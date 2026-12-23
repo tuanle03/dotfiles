@@ -306,7 +306,8 @@ autocmd BufWritePre * :%s/\s\+$//e "FixWhitespace
 " let g:syntastic_check_on_wq = 0
 " let g:syntastic_ruby_checkers = ['rubocop']
 " let g:tmuxline_powerline_separators = 1
-" let g:airline#extensions#tmuxline#enabled = 0
+" The tmux bar is drawn by tmux/.tmux.conf; airline would overwrite it on start
+let g:airline#extensions#tmuxline#enabled = 0
 
 let g:ale_lint_on_text_changed = 'always'
 let g:ale_ruby_rubocop_executable = 'bundle'

@@ -103,6 +103,11 @@ Prefix is `C-Space`. Vim-style pane navigation (`h/j/k/l`). Config splits across
 - `.tmux.conf.vim` — vi key bindings
 - `.tmux.conf.local` — local overrides
 
+The bar shows one dot per Claude Code pane: `◆` waiting for you, green done and not
+seen yet, orange working, purple background command, `○` idle. `prefix a` lists the
+sessions and jumps to one. `tmux/ai-status` (linked as `~/.local/bin/tmux-ai`) reads
+the states. `claude-mods/tmux-images` draws the pictures tools return inside tmux; a click opens one full size.
+
 ## Requirements
 
 - macOS (Apple Silicon or Intel)

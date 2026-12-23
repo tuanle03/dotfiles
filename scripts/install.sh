@@ -25,6 +25,7 @@ echo "==> Tmux"
 symlink "$DOTFILES/tmux/.tmux.conf"       "$HOME/.tmux.conf"
 symlink "$DOTFILES/tmux/.tmux.conf.local" "$HOME/.tmux.conf.local"
 symlink "$DOTFILES/tmux/.tmux.conf.vim"   "$HOME/.tmux.conf.vim"
+symlink "$DOTFILES/tmux/ai-status"        "$HOME/.local/bin/tmux-ai"
 
 echo "==> Tmuxinator"
 symlink "$DOTFILES/tmuxinator" "$HOME/.config/tmuxinator"
@@ -51,6 +52,8 @@ symlink "$DOTFILES/.claude/RTK.md"        "$HOME/.claude/RTK.md"
 symlink "$DOTFILES/.claude/DELEGATION.md" "$HOME/.claude/DELEGATION.md"
 symlink "$DOTFILES/.claude/settings.json" "$HOME/.claude/settings.json"
 symlink "$DOTFILES/.claude/agents"        "$HOME/.claude/agents"
+# A plugin folder under skills/ loads by itself in every session.
+[ -L "$HOME/.claude/skills/tmux-images" ] || symlink "$DOTFILES/claude-mods/tmux-images" "$HOME/.claude/skills/tmux-images"
 
 echo "==> Neovim plugins (packer.nvim)"
 PACKER="$HOME/.local/share/nvim/site/pack/packer/start/packer.nvim"
