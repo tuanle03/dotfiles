@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""The git worktrees of a repository: what is still in each, and who works there.
+
+worktrees CLIENT PANE   fzf list for the repository tmux pane PANE works in. Enter opens
+                        one in tmux client CLIENT, Ctrl-X removes the marked ones after asking
+
+Nothing gets lost with a worktree: one with changes that are not committed, with
+commits that no branch has, or with a Claude Code at work is not removed. Its branch stays.
+"""
+
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+HOME = os.path.expanduser("~")
+TMUX_AI = os.environ.get("TMUX_AI", f"{HOME}/.local/bin/tmux-ai")
+PLAIN, RED, GREEN, ORANGE, BLUE, GREY, END = "", "\033[38;5;217m", "\033[38;5;120m", "\033[38;5;215m", "\033[38;5;110m", "\033[38;5;245m", "\033[0m"
+JUST_USED = 6 * 3600  # seconds; a merged worktree touched since then may still be in use
+SHELLS = {"zsh", "bash", "sh", "fish", "tmux", "login"}
+REBUILT = re.compile(r"(^|/)(node_modules|log|tmp/(cache|pids|sockets)|coverage|__pycache__|\.DS_Store)(/|$)")
+
+
+def run(*command, timeout=20):
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return done.stdout if done.returncode == 0 else None
+
+
+def git(folder, *args):
+    return run("git", "--no-optional-locks", "-C", folder, *args)
+
+
+def tmux(*args):
+    return run("tmux", *args) or ""
+
+
+def ago(seconds):
+    for size, unit in ((86400, "d"), (3600, "h"), (60, "m")):
+        if seconds >= size:
+            return f"{int(seconds // size)}{unit}"
+    return "<1m"
+
+
+def inside(folder, tree):
+    return folder == tree or folder.startswith(tree + "/")
+
+
+def listed(repo):
+    """The worktrees git knows, the main one first."""
+    trees = []
+    for block in (git(repo, "worktree", "list", "--porcelain") or "").strip().split("\n\n"):
+        fields = dict((line.split(" ", 1) + [""])[:2] for line in block.splitlines())
+        if "worktree" in fields and "bare" not in fields:
+            branch = fields.get("branch", "").removeprefix("refs/heads/")
+            trees.append({"path": fields["worktree"], "head": fields["HEAD"], "branch": branch, "main": not trees, "locked": "locked" in fields})
+    return trees
+
+
+def pull_requests(repo):
+    """From GitHub, or from the copy this run of the list keeps."""
+    kept = os.environ.get("WORKTREES_PULLS")
+    if kept and os.path.exists(kept):
+        with open(kept) as file:
+            return json.load(file)
+    out = run("sh", "-c", f"cd {shlex.quote(repo)} && gh pr list --state all --limit 300 --json number,state,headRefName,headRefOid", timeout=8)
+    pulls = json.loads(out) if out else []
+    if kept and out:
+        with open(kept, "w") as file:
+            file.write(out)
+    return pulls
+
+
+def people():
+    """(folder, pane, name) of each live Claude Code, in tmux or not, for each folder it
+    was in of late, the newest first."""
+    return [line.split("\t") for line in (run(TMUX_AI, "folders") or "").splitlines()]
+
+
+def processes():
+    """(folder it runs in, pid, name) of the user's processes."""
+    found, pid, name = [], 0, ""
+    for line in (run("/usr/sbin/lsof", "-w", "-a", "-d", "cwd", "-u", str(os.getuid()), "-Fpcn") or "").splitlines():
+        kind, value = line[:1], line[1:]
+        if kind == "p":
+            pid = int(value)
+        elif kind == "c":
+            name = value
+        elif kind == "n":
+            found.append((value, pid, name))
+    return found
+
+
+def examine(tree, base, pulls, claudes, running):
+    """Adds what is in the worktree: `state` to show, `why_not` to remove it, `free` if done with."""
+    path, head = tree["path"], tree["head"]
+    tree["claudes"] = [name for folder, _, name in claudes if inside(folder, path)]
+    tree["running"] = [(pid, name) for folder, pid, name in running if inside(folder, path) and name not in SHELLS]
+    tree["used"], tree["free"], tree["why_not"] = 0, False, ""
+    if tree["main"]:
+        tree["state"], tree["colour"], tree["why_not"] = "thư mục gốc", BLUE, "là thư mục gốc"
+        return tree
+    if not os.path.isdir(path):
+        tree["state"], tree["colour"], tree["free"] = "thư mục đã mất", GREEN, True
+        return tree
+    folder = (git(path, "rev-parse", "--absolute-git-dir") or "").strip()
+    # The last commit, checkout or reset. The files' own times say less: `git status` and `git gc` write them too.
+    last = re.search(r"@\{(\d+)", git(path, "reflog", "show", "-1", "--date=unix", "HEAD") or "")
+    tree["used"] = int(last[1]) if last else 0
+    changed = git(path, "status", "--porcelain")
+    count = lambda *without: int(git(path, "rev-list", "--count", "HEAD", "--not", *without) or -1)
+    only_here, not_pushed = count("--remotes", "--branches", "--tags") if not tree["branch"] else 0, count("--remotes")
+    same = [pull for pull in pulls if pull["headRefOid"] == head]
+    pull = max(same or [pull for pull in pulls if tree["branch"] and pull["headRefName"] == tree["branch"]], key=lambda pull: pull["number"], default=None)
+    in_base = git(path, "merge-base", "--is-ancestor", head, base) is not None
+
+    if changed is None or only_here < 0 or not_pushed < 0:
+        tree["why_not"] = "git không đọc được"
+    elif changed:
+        tree["why_not"] = f"{len(changed.splitlines())} file chưa commit"
+    elif only_here:
+        tree["why_not"] = f"{only_here} commit không nằm trên nhánh nào"
+    elif tree["locked"]:
+        tree["why_not"] = "đang bị khoá (git worktree lock)"
+    if tree["claudes"]:
+        tree["state"], tree["colour"] = "✻ " + tree["claudes"][0], ORANGE
+        tree["why_not"] = "Claude đang làm ở đây"
+    elif tree["why_not"]:
+        tree["state"], tree["colour"] = tree["why_not"], RED
+    elif same and pull["state"] == "MERGED" or in_base:
+        recent = time.time() - tree["used"] < JUST_USED
+        merged = f"đã merge #{pull['number']}" if same and pull["state"] == "MERGED" else f"đã có trong {base.split('/')[-1]}"
+        tree["state"], tree["colour"], tree["free"] = merged + (" · mới dùng" if recent else " · dọn được"), PLAIN if recent else GREEN, not recent
+    elif pull and pull["state"] == "OPEN":
+        tree["state"], tree["colour"] = f"PR #{pull['number']} đang mở", PLAIN
+    elif not_pushed:
+        tree["state"], tree["colour"] = f"{not_pushed} commit chưa đẩy lên", PLAIN
+    else:
+        tree["state"], tree["colour"] = f"PR #{pull['number']} đã đóng" if pull and pull["state"] == "CLOSED" else "đã đẩy lên, chưa merge", PLAIN
+    return tree
+
+
+def examined(repo, paths=None):
+    base = (git(repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD") or "").strip()
+    base = base or next((name for name in ("origin/main", "origin/master", "main", "master") if git(repo, "rev-parse", "-q", "--verify", name)), "HEAD")
+    trees = [tree for tree in listed(repo) if paths is None or tree["path"] in paths]
+    with ThreadPoolExecutor(8) as pool:
+        pulls, claudes, running = pool.submit(pull_requests, repo), pool.submit(people), pool.submit(processes)
+        pulls, claudes, running = pulls.result(), claudes.result(), running.result()
+        # One inside another, as .claude/worktrees is inside the main one, is not the outer one's.
+        every = sorted((tree["path"] for tree in listed(repo)), key=len, reverse=True)
+        own = lambda things, path: [thing for thing in things if next((tree for tree in every if inside(thing[0], tree)), None) == path]
+        return list(pool.map(lambda tree: examine(tree, base, pulls, own(claudes, tree["path"]), own(running, tree["path"])), trees))
+
+
+def row(tree):
+    used = ago(time.time() - tree["used"]) if tree.get("used") else ""
+    busy = f"▶{len(tree['running'])}" if tree.get("running") else ""
+    state = tree.get("state", "đang xem…")
+    return (
+        f"{tree['path']}\t{tree.get('colour', GREY)}{state[:34]:<34}{END} {os.path.basename(tree['path'])[:22]:<22} "
+        f"{used:>4} {busy:<4} {GREY}{tree['branch'] or 'không ở nhánh nào, ' + tree['head'][:9]}{END}"
+    )
+
+
+def rows(trees):
+    def order(tree):
+        return (not tree.get("main"), not tree.get("claudes"), tree.get("free", False), not tree.get("why_not"), -tree.get("used", 0))
+    return "\n".join(row(tree) for tree in sorted(trees, key=order))
+
+
+def refresh(repo, path):
+    """Tells fzf to take the finished list."""
+    with open(f"{path}.new", "w") as file:
+        file.write(rows(examined(repo)))
+    os.replace(f"{path}.new", path)
+    print(f"reload-sync(cat {shlex.quote(path)})")
+
+
+def about(path):
+    if not os.path.isdir(path):
+        print("Thư mục này không còn trên đĩa, chỉ còn tên trong git.")
+        return
+    print(f"{BLUE}{path.replace(HOME, '~')}{END}\n")
+    print(git(path, "log", "--color=always", "--format=%C(auto)%h %C(245)%cr%C(auto)  %s", "-6") or "")
+    changed = (git(path, "-c", "color.status=always", "status", "--short") or "").splitlines()
+    print("\n".join(changed[:12] + ([f"… và {len(changed) - 12} file nữa"] if len(changed) > 12 else [])) or f"{GREY}Không có file sửa dở{END}")
+    here = [f"{pid} {name}" for folder, pid, name in processes() if inside(folder, path) and name not in SHELLS]
+    print(f"\nĐang chạy: {', '.join(here[:8]) or 'không có gì'}", flush=True)
+    size = run("du", "-sh", path, timeout=60)
+    print(f"Dung lượng: {size.split()[0] if size else '?'}")
+
+
+def go(client, path):
+    """To the pane of the Claude that works there, else to one in that folder, else to a new tab."""
+    if not os.path.isdir(path):
+        return
+    panes = [line.split("\t") for line in tmux("list-panes", "-a", "-F", "#{pane_id}\t#{pane_current_path}").splitlines()]
+    known = {pane for pane, _ in panes}
+    there = [pane for folder, pane, _ in people() if pane in known and inside(folder, path)] + [pane for pane, folder in panes if inside(folder, path)]
+    if there:
+        tmux("switch-client", "-c", client, "-t", there[0])
+    else:
+        session = tmux("display-message", "-c", client, "-p", "#{session_id}").strip()
+        tmux("new-window", "-t", f"{session}:", "-c", path)
+
+
+def stop(running):
+    """True once none of them is left."""
+    for pid, _ in running:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    for _ in range(50):
+        if not any(run("ps", "-p", str(pid)) for pid, _ in running):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def remove(repo, *paths):
+    print("\033[2J\033[HĐang kiểm tra lại…")
+    trees = examined(repo, set(paths))
+    print("\033[2J\033[H", end="")
+    kept, going = [tree for tree in trees if tree["why_not"]], [tree for tree in trees if not tree["why_not"]]
+    for tree in kept:
+        print(f"{RED}Giữ lại{END}  {os.path.basename(tree['path'])}: {tree['why_not']}")
+    for tree in going:
+        print(f"{ORANGE}Xoá{END}      {os.path.basename(tree['path'])}: {tree['state']}   {GREY}{tree['branch'] or tree['head'][:9]}{END}")
+        ignored = [line[3:] for line in (git(tree["path"], "status", "--ignored", "--porcelain") or "").splitlines() if line.startswith("!! ")]
+        ignored = [name for name in ignored if not REBUILT.search(name)]
+        if ignored:
+            print(f"           mất theo, git không giữ: {', '.join(ignored[:8])}{f' và {len(ignored) - 8} thứ nữa' if len(ignored) > 8 else ''}")
+        if tree["running"]:
+            print(f"           sẽ tắt: {', '.join(f'{pid} {name}' for pid, name in tree['running'])}")
+    if not going:
+        input("\nKhông có gì để xoá. Enter để quay lại.")
+        return
+    print(f"\nXoá {len(going)} thư mục worktree. Nhánh và commit vẫn còn trong git.")
+    try:
+        if input("Gõ y rồi Enter để xoá, chỉ Enter để thôi: ").strip().lower() != "y":
+            return
+    except (EOFError, KeyboardInterrupt):
+        return
+    for tree in going:
+        name = os.path.basename(tree["path"])
+        print(f"{name}… ", end="", flush=True)
+        if not stop(tree["running"]):
+            print(f"{RED}chưa xoá: có tiến trình không chịu tắt{END}")
+            continue
+        done = subprocess.run(["git", "-C", repo, "worktree", "remove", tree["path"]], capture_output=True, text=True)
+        print("đã xoá" if done.returncode == 0 else f"{RED}chưa xoá: {done.stderr.strip().splitlines()[-1]}{END}")
+    input("\nXong. Enter để quay lại.")
+
+
+def pick(client, pane):
+    folder = next((folder for folder, at, _ in people() if at == pane), None) or tmux("display-message", "-p", "-t", pane, "#{pane_current_path}").strip()
+    common = git(folder, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    trees = listed(folder) if common else []
+    if not trees:
+        input(f"{folder.replace(HOME, '~')} không nằm trong repo git nào.\nMở bảng này từ một tab đang đứng trong repo. Enter để đóng.")
+        return
+    repo, me = trees[0]["path"], shlex.quote(__file__)
+    with tempfile.TemporaryDirectory() as kept:
+        path = f"{kept}/rows"
+        again = f"bg-transform({me} refresh {shlex.quote(repo)} {shlex.quote(path)})"
+        header = f"{os.path.basename(repo)}\nEnter mở · Tab đánh dấu · Ctrl-X dọn các dòng đã đánh dấu · gõ \"dọn\" rồi Ctrl-A để đánh dấu mọi dòng dọn được"
+        chosen = subprocess.run(
+            [
+                "fzf", "--ansi", "--exact", "--multi", "--delimiter=\t", "--with-nth=2..", "--no-sort", "--layout=reverse", "--info=inline-right", "--prompt=❯ ",
+                "--marker=✓ ", "--track", "--id-nth=1", f"--header={header}", f"--preview={me} about {{1}}", "--preview-window=down,45%,border-top,nowrap",
+                f"--bind=start:{again}", "--bind=ctrl-a:select-all", "--bind=tab:toggle+down",
+                f"--bind=ctrl-x:execute({me} remove {shlex.quote(repo)} {{+1}})+clear-selection+clear-query+{again}",
+            ],
+            input=rows(trees), stdout=subprocess.PIPE, text=True, env={**os.environ, "WORKTREES_PULLS": f"{kept}/pulls"},
+        ).stdout.split("\t")[0]
+    if chosen:
+        go(client, chosen)
+
+
+if __name__ == "__main__":
+    os.chdir("/")  # else it counts itself among the processes of the folder it was started in
+    commands = {"refresh": refresh, "about": about, "remove": remove}
+    try:
+        if sys.argv[1] in commands:
+            commands[sys.argv[1]](*sys.argv[2:])
+        else:
+            pick(*sys.argv[1:3])
+    except (BrokenPipeError, KeyboardInterrupt, EOFError):
+        pass

@@ -165,6 +165,33 @@ def is_fresh_login(grace_secs: float = 10.0) -> bool:
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 
+def keep_usage(limits: dict) -> None:
+    """Hands the account's limits to the tmux bar (dotfiles, tmux/ai-status)."""
+    folder = Path(os.environ.get("AI_STATUS_USAGE") or Path.home() / ".cache" / "claude-usage")
+    config = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    path = folder / f"{config.parent.name if config.name == 'config' else 'claude'}.json"
+    try:
+        kept = json.loads(path.read_text())
+    except (OSError, ValueError):
+        kept = {}
+    new = dict(kept)
+    for name in ("five_hour", "seven_day"):
+        limit = limits.get(name) or {}
+        percent, reset = limit.get("used_percentage"), parse_resets_at(limit.get("resets_at"))
+        if percent is None or reset is None:
+            continue
+        old_percent, old_reset = kept.get(name) or (0, 0)
+        # An idle session still reports what it last heard: only a later window, or more
+        # use of the same one, is news.
+        if reset > old_reset + 300 or (abs(reset - old_reset) <= 300 and percent > old_percent):
+            new[name] = [percent, reset]
+    if new != kept:
+        folder.mkdir(parents=True, exist_ok=True)
+        fresh = path.with_suffix(f".{os.getpid()}")
+        fresh.write_text(json.dumps(new))
+        fresh.replace(path)
+
+
 def main() -> None:
     try:
         raw = sys.stdin.read()
@@ -206,6 +233,11 @@ def main() -> None:
     five_reset = five_h.get("resets_at")
     seven_pct  = seven_d.get("used_percentage")
     seven_reset = seven_d.get("resets_at")
+
+    try:
+        keep_usage(rl)
+    except Exception:
+        pass  # the status line matters more
 
     cost_str = extract_cost(data)
 

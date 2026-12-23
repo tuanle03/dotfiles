@@ -103,10 +103,17 @@ Prefix is `C-Space`. Vim-style pane navigation (`h/j/k/l`). Config splits across
 - `.tmux.conf.vim` — vi key bindings
 - `.tmux.conf.local` — local overrides
 
-The bar shows one dot per Claude Code pane: `◆` waiting for you, green done and not
-seen yet, orange working, purple background command, `○` idle. `prefix a` lists the
-sessions and jumps to one. `tmux/ai-status` (linked as `~/.local/bin/tmux-ai`) reads
-the states. `claude-mods/tmux-images` draws the pictures tools return inside tmux; a click opens one full size.
+The bar shows one mark per Claude Code pane: `◆` waiting for you (the tab flashes until
+you open it), `✓` done and not seen yet, `✻` and a light running through the title while it works, a turning `◐` for a
+background command, `○` idle. `tmux/ai-status` (linked as `~/.local/bin/tmux-ai`) reads
+the states. `claude-mods/tmux-images` draws the pictures tools return inside tmux; a click opens one full size, over the screen from tmux 3.8 on and in a tab of its own before. With more pictures on the screen than tmux can redraw at once, the rest are grey boxes until there is room; a click opens those too.
+
+- `prefix a`: every session with its screen. Enter goes there, Ctrl-Y takes the lit choice of its prompt, Ctrl-N refuses, Tab sends a message.
+- `prefix R`: opens the tabs of the last tmux server again, each Claude conversation on its own account. The loop saves them to `~/.local/state/tmux-ai`.
+- `prefix w`: the git worktrees of the repository, with what is still in each. Enter opens one, Ctrl-X removes the marked ones after asking. One with changes, stray commits or a Claude at work stays, and so does every branch.
+- iTerm2 gets the status of each tmux session, for its tabs and its Cockpit (`⌥⇧⌘C`).
+- The mouse is on: a click on a tab goes there, dragging in a shell copies, `⌥` and drag selects as iTerm2 does.
+- On the right: how much of its nearer limit (5 hours or 7 days) each account has used. `.claude/statusline.py` writes it to `~/.cache/claude-usage`; `~/.claude/statusline.py` must be the same file.
 
 ## Requirements
 

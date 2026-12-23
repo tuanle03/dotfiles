@@ -1,75 +1,104 @@
 #!/usr/bin/env python3
 """Status of every Claude Code session running in this tmux server.
 
-ai-status          loop for `#(...)` in status-right: writes the window options
-                   @ai (one dot per Claude pane) and @ai_name (the session's
-                   name, cut to its share of the bar), prints the totals
-ai-status pick C   fzf list of the sessions; Enter moves tmux client C there
+ai-status          loop that keeps the bar's marks, titles and totals up to date and
+                   moves the marks; .tmux.conf starts it, one runs per server
+ai-status pick C   fzf list of the sessions, with their screens; Enter moves tmux
+                   client C there, other keys answer without going there
+ai-status restore C   list of the tabs the last tmux server had; opens the chosen ones
+ai-status folders  the folders, pane and name of every live session, for tmux/worktrees
 ai-status redraw   makes the Claude panes on screen send their pictures again
 
 Claude Code keeps <config dir>/sessions/<pid>.json with its status. The file is
 internal to Claude Code, so an unknown status is drawn as idle, never an error.
 """
 
+import fcntl
 import glob
 import json
+import math
 import os
 import re
+import shlex
 import subprocess
 import sys
+import tempfile
 import time
 import unicodedata
 
 HOME = os.path.expanduser("~")
+STATE = os.environ.get("AI_STATUS_STATE", f"{HOME}/.local/state/tmux-ai")  # the tabs, for `restore`
+USAGE = os.environ.get("AI_STATUS_USAGE", f"{HOME}/.cache/claude-usage")  # written by .claude/statusline.py
 SESSION_FILES = os.environ.get(
     "AI_STATUS_GLOB", f"{HOME}/.claude/sessions/*.json:{HOME}/.claude-accounts/*/config/sessions/*.json"
 ).split(":")
 
+IT2 = os.environ.get("AI_STATUS_IT2", "/Applications/iTerm.app/Contents/Resources/utilities/it2")
+# iTerm2's own words and colours; it sorts its Cockpit by them.
+IN_ITERM = {
+    "waiting": ("waiting", "#0a84ff"), "done": ("done", "#30d158"), "working": ("working", "#ff9500"),
+    "background": ("background", "#bf5af2"), "idle": ("idle", "#30d158"),
+}
+
 # Most urgent first: this is also the order of the list and of the totals.
+# Shapes differ as well as colours, and only what is under way moves. Working looks
+# as it does in Claude Code: its star, and a light that runs through the title.
 STATES = {
     "waiting": ("◆", "colour217", "chờ anh"),
-    "done": ("●", "colour120", "xong, chưa xem"),
-    "working": ("●", "colour215", "đang chạy"),
-    "background": ("●", "colour183", "lệnh nền"),
+    "done": ("✓", "colour120", "xong, chưa xem"),
+    "working": ("✢✳✶✻✽✻✶✳", "colour215", "đang chạy"),
+    "background": ("◐◓◑◒", "colour183", "lệnh nền"),
     "idle": ("○", "colour250", "rảnh"),
 }
+TICK = 0.1  # seconds between two looks of the bar while something moves
+FRAME = {"working": 0.15, "background": 0.4}  # seconds each shape stays
+SWEEP = 2.4  # seconds the light takes through a title
+LIGHT = 3.2  # its reach to each side, in columns
+PLAIN, LIT = (238, 238, 238), (255, 160, 60)
+FLASH = 0.6  # seconds a waiting tab is lit, then unlit
 ORDER = list(STATES)
 WAITING_FOR = {"permission prompt": "chờ duyệt", "input needed": "chờ trả lời"}
 MIN_TITLE = 6  # columns; with less room than that for each, tmux scrolls the tabs
+STEADY = 10  # seconds the tabs must stay the same to be saved: a shutdown closes them one by one
+KEPT = 5  # earlier servers whose tabs can still be opened again
+HINT = 600  # seconds a new server's bar says that there are tabs to open again
 FROM_CLAUDE = {"busy": "working", "waiting": "waiting", "shell": "background"}
 
 
 def tmux(*args):
-    run = subprocess.run(["tmux", *args], capture_output=True, text=True)
+    try:
+        run = subprocess.run(["tmux", *args], capture_output=True, text=True)
+    except FileNotFoundError:  # for a moment, while brew upgrades it
+        return None
     return run.stdout if run.returncode == 0 else None
 
 
 def list_panes():
-    """Every pane, and `client name -> bytes tmux threw away` of the clients.
+    """Every pane, and `client name -> (its session, bytes tmux threw away)`.
 
     `visible`: its window is on a terminal; `watched`: on one that has the focus.
     """
     out = tmux(
         "list-clients", "-F", "client\t#{session_id}\t#{client_flags}\t#{client_name}\t#{client_discarded}\t#{client_width}", ";",
         "list-panes", "-a", "-F",
-        "pane\t#{pane_id}\t#{pane_tty}\t#{window_id}\t#{session_name}:#{window_index}\t#{session_id}\t#{window_active}\t#{pane_active}\t#{pane_in_mode}\t#{window_width}\t#{window_name}",
+        "pane\t#{pane_id}\t#{pane_tty}\t#{window_id}\t#{session_name}:#{window_index}\t#{session_id}\t#{window_active}\t#{pane_active}\t#{pane_in_mode}\t#{window_width}\t#{window_name}\t#{automatic-rename}\t#{window_layout}\t#{pane_current_path}\t#{pane_floating_flag}\t#{pid}.#{start_time}",
     )
     if out is None:
         return None, {}
-    focused, widths, discarded, panes = set(), {}, {}, []
+    focused, widths, clients, panes = set(), {}, {}, []
     for kind, *fields in (line.split("\t") for line in out.splitlines()):
         if kind == "client":
             widths[fields[0]] = min(int(fields[4]), widths.get(fields[0], 9999))
-            discarded[fields[2]] = fields[3]
+            clients[fields[2]] = fields[0], fields[3]
             if "focused" in fields[1].split(","):
                 focused.add(fields[0])
         else:
-            pane = dict(zip(("id", "tty", "window", "place", "session", "window_active", "active", "in_mode", "width", "window_name"), fields))
+            pane = dict(zip(("id", "tty", "window", "place", "session", "window_active", "active", "in_mode", "width", "window_name", "auto_name", "layout", "path", "floating", "server"), fields))
             pane["visible"] = pane["window_active"] == "1" and pane["session"] in widths
             pane["watched"] = pane["visible"] and pane["session"] in focused
             pane["bar"] = widths.get(pane["session"], int(pane["width"]))
             panes.append(pane)
-    return panes, discarded
+    return panes, clients
 
 
 def redraw_pictures(agents):
@@ -111,8 +140,8 @@ def is_alive(pid):
     return True
 
 
-def claude_sessions():
-    """tty -> the record of the Claude Code session on it."""
+def claude_records():
+    """pid -> the record of each live Claude Code session."""
     records = {}
     for pattern in SESSION_FILES:
         for path in glob.glob(pattern):
@@ -123,9 +152,44 @@ def claude_sessions():
             except (OSError, ValueError, KeyError, TypeError):
                 continue  # being rewritten, or gone since the glob
             if is_alive(pid):
+                account = re.search(r"/\.claude-accounts/([^/]+)/config/", path)
+                record["account"] = account[1] if account else ""
                 records[pid] = record
+    return records
+
+
+def claude_sessions():
+    """tty -> the record of the Claude Code session on it."""
+    records = claude_records()
     ttys = tty_of(list(records))
     return {ttys[pid]: record for pid, record in records.items() if pid in ttys}
+
+
+def transcript(conversation, config=f"{HOME}/.claude"):
+    return next(iter(glob.glob(f"{config}/projects/*/{glob.escape(conversation)}.jsonl")), None)
+
+
+def working_in(record):
+    """The folders a session was in of late, the newest first. Its record keeps the one
+    it started in, but each line of its transcript says where it was."""
+    try:
+        with open(transcript(record["sessionId"]), "rb") as file:
+            file.seek(max(os.path.getsize(file.name) - (1 << 20), 0))
+            found = re.findall(rb'"cwd":("(?:[^"\\]|\\.)*")', file.read())
+        return [json.loads(folder) for folder in dict.fromkeys(reversed(found))] or [str(record.get("cwd") or "")]
+    except (OSError, KeyError, TypeError, ValueError):
+        return [str(record.get("cwd") or "")]
+
+
+def folders():
+    """Every live session, those outside tmux too."""
+    panes = {pane["tty"]: pane["id"] for pane in list_panes()[0] or []}
+    records = claude_records()
+    ttys = tty_of(list(records))
+    for pid, record in records.items():
+        name = " ".join(str(record.get("name") or "Claude").split())
+        for folder in working_in(record):
+            print(f"{folder}\t{panes.get(ttys.get(pid), '')}\t{name}")
 
 
 def state_of(record, seen_at):
@@ -135,14 +199,48 @@ def state_of(record, seen_at):
     return state
 
 
-def dot(state):
-    glyph, colour, _ = STATES[state]
-    return f"#[fg={colour}]{glyph}"
+def mark(state, flashing=False):
+    """The bar's sign for a state; one that moves is a variable `frames` sets."""
+    if state in FRAME:
+        return f"#{{ai_{state}}}"
+    if state == "waiting" and flashing:
+        return "#{ai_flash}" + STATES[state][0]
+    return f"#[fg={STATES[state][1]},noreverse]{STATES[state][0]}"
+
+
+def sweep(title, now):
+    """The title with the light where it is at this moment."""
+    light = now / SWEEP % 1 * (len(title) + 4 * LIGHT) - 2 * LIGHT
+    text, before, last = "", "", None
+    for index, char in enumerate(title):
+        step = round(8 * math.exp(-(((index - light) / LIGHT) ** 2)))
+        # "##[" is tmux's way to write "#["; and a joined character must stay whole.
+        if step != last and before not in ("#", "\u200d") and unicodedata.category(char) not in ("Mn", "Me", "Cf"):
+            text += "#[fg=#%02x%02x%02x]" % tuple(round(a + (b - a) * step / 8) for a, b in zip(PLAIN, LIT))
+            last = step
+        text += char
+        before = char
+    return text
+
+
+def frames(now, texts, working):
+    """The variables that move, as they look at this moment. `working`: windows."""
+    shown = {}
+    for state, seconds in FRAME.items():
+        if any(f"#{{ai_{state}}}" in text for text in texts.values()):
+            shapes, colour, _ = STATES[state]
+            shown[f"ai_{state}"] = f"#[fg={colour},noreverse]{shapes[int(now / seconds) % len(shapes)]}"
+    if any("#{ai_flash}" in text for text in texts.values()):
+        lit = "reverse" if int(now / FLASH) % 2 else "noreverse"
+        shown["ai_flash"] = f"#[fg={STATES['waiting'][1]},{lit}]"
+    for window in working:
+        shown[f"ai_name_{window}"] = sweep(texts[f"ai_name_{window}"], now)
+    return shown
 
 
 def snapshot(seen, now):
     """Panes that run Claude, each with its state. `seen`: pane -> last time on screen."""
-    panes, discarded = list_panes()
+    panes, clients = list_panes()
     if panes is None:
         return None, None, None
     sessions = claude_sessions()
@@ -157,7 +255,9 @@ def snapshot(seen, now):
             pane["since"] = record.get("statusUpdatedAt", 0) / 1000
             pane["waiting_for"] = record.get("waitingFor") or ""
             pane["cwd"] = str(record.get("cwd") or "")
-    return panes, [pane for pane in panes if "state" in pane], discarded
+            pane["record"] = record
+            pane["account"], pane["conversation"] = record["account"], record.get("sessionId") or ""
+    return panes, [pane for pane in panes if "state" in pane], clients
 
 
 def columns(text):
@@ -196,18 +296,47 @@ def share(wanted, room):
     return given
 
 
-def window_labels(panes, agents, totals):
-    """window id -> (dots, title), the titles as wide as each session's bar allows.
+def usage(now):
+    """(account, 5 hour %, its reset, 7 day %, its reset) of each account used this week."""
+    found = []
+    for path in sorted(glob.glob(f"{USAGE}/*.json")):
+        try:
+            with open(path) as file:
+                limits = json.load(file)
+            row = [os.path.basename(path)[:-5]]
+            for name in ("five_hour", "seven_day"):
+                percent, reset = limits.get(name) or (0, 0)
+                row += [percent if reset > now else 0, reset]
+        except (OSError, ValueError, TypeError):
+            continue  # being rewritten
+        if row[4] > now:
+            found.append(row)
+    return found
+
+
+def quota(limits, short):
+    """How much of the nearer limit each account has used, for the bar."""
+    text = ""
+    for account, five, _, seven, _ in limits:
+        percent = round(max(five, seven))
+        colour = "colour217" if percent >= 85 else "colour215" if percent >= 60 else "colour255"
+        text += f"#[fg=colour110]{account[:1] if short else account} #[fg={colour}]{percent}%  "
+    return text
+
+
+def window_labels(panes, agents, totals_width, limits):
+    """window id -> (marks, title, state), the titles as wide as each session's bar allows.
+    And session id -> its `quota`, the short one when the long one would cut a title.
 
     Counts the columns of status-left, window-status-format and status-right in
     .tmux.conf: change them together.
     """
-    labels = {}
+    labels, quotas = {}, {}
     for session in {pane["session"] for pane in panes}:
         windows = {pane["window"]: pane for pane in panes if pane["session"] == session}
         first = next(iter(windows.values()))
         session_name = first["place"].rsplit(":", 1)[0]
-        room = first["bar"] - (columns(session_name) + 3) - (columns(totals) + 1) - 2 - 1  # 2: the current tab's arrows
+        room = first["bar"] - (columns(session_name) + 3) - (totals_width + 1) - max(len(windows), 2) - 1  # arrows between tabs
         titles = {}
         for window, pane in windows.items():
             here = [agent for agent in agents if agent["window"] == window]
@@ -215,41 +344,184 @@ def window_labels(panes, agents, totals):
             if here:
                 urgent = min(here, key=lambda agent: ORDER.index(agent["state"]))
                 titles[window] = urgent["name"]
-                labels[window] = ("".join(dot(agent["state"]) for agent in here), "")
+                flashing = urgent["state"] == "waiting" and not pane["watched"]
+                title_style = "#{ai_flash}" if flashing else "#[fg=colour255,noreverse]"
+                labels[window] = ("".join(mark(agent["state"], flashing) for agent in here) + title_style + " ", "", urgent["state"])
                 room -= len(here) + 1
             else:
-                labels[window] = ("", "")
+                labels[window] = ("", "", None)
                 room -= columns(pane["window_name"])
-        for (window, title), width in zip(titles.items(), share([columns(title) for title in titles.values()], room)):
-            labels[window] = (labels[window][0], cut(title, width))
-    return labels
+        wanted = [columns(title) for title in titles.values()]
+        quotas[session] = quota(limits, short=sum(wanted) + columns(quota(limits, False)) > room)
+        for (window, title), width in zip(titles.items(), share(wanted, room - columns(quotas[session]))):
+            labels[window] = (labels[window][0], cut(title, width), labels[window][2])
+    return labels, quotas
+
+
+def bar(panes, agents, limits, hint):
+    """The bar's variables: ai_totals, ai_quota_ of every session, and ai_marks_ and ai_name_ of every window.
+    And the windows whose title shows a session at work."""
+    totals, width = [f"#[fg=colour255]{hint}"] if hint else [], columns(hint)
+    for state in ORDER:
+        count = sum(agent["state"] == state for agent in agents)
+        if count and state != "idle":
+            flashing = any(agent["state"] == state and not agent["watched"] for agent in agents)
+            totals.append(f"{mark(state, flashing)}{count}#[noreverse]")
+            width += 1 + len(str(count)) + (width > 0)
+    shown = {"ai_totals": " ".join(totals)}
+    labels, quotas = window_labels(panes, agents, width, limits)
+    shown.update((f"ai_quota_{session}", text) for session, text in quotas.items())
+    for window, (marks, title, _) in labels.items():
+        shown[f"ai_marks_{window}"], shown[f"ai_name_{window}"] = marks, title
+    return shown, [window for window, (_, _, state) in labels.items() if state == "working"]
+
+
+def show(old, new, clients):
+    """Hand the bar's variables to tmux and redraw that one line.
+
+    Hidden environment variables, not options: tmux draws the whole screen again
+    each time an option is set, and that wipes the pictures off it.
+    """
+    commands = [["setenv", "-gu", name] for name in old.keys() - new.keys()]
+    for name, value in new.items():
+        if old.get(name) != value:
+            value = value[:-1] + "\\;" if value.endswith(";") else value  # else it would end the command
+            commands.append(["setenv", "-gh", name, value])
+    if commands:
+        commands += [["refresh-client", "-S", "-t", client] for client in clients]
+        tmux(*[word for command in commands for word in (*command, ";")][:-1])
+
+
+def state_file(kind):
+    socket = os.path.basename(os.environ["TMUX"].split(",")[0])
+    return f"{STATE}/{socket}.{kind}.json"
+
+
+def load(kind, default):
+    try:
+        with open(state_file(kind)) as file:
+            return json.load(file)
+    except (OSError, ValueError):
+        return default
+
+
+def save(kind, value):
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    path = state_file(kind)
+    with open(f"{path}.new", "w") as file:
+        json.dump(value, file, ensure_ascii=False)
+    os.replace(f"{path}.new", path)
+
+
+def tabs(panes):
+    """The sessions as they can be opened again: windows, folders, conversations."""
+    sessions = {}
+    for pane in panes:
+        if pane["floating"] == "1":  # a picture (claude-mods/tmux-images), open for a moment
+            continue
+        name, index = pane["place"].rsplit(":", 1)
+        window = sessions.setdefault(name, {}).setdefault(
+            index, {"name": "" if pane["auto_name"] == "1" else pane["window_name"], "layout": pane["layout"], "panes": []}
+        )
+        claude = None
+        if pane.get("conversation"):
+            claude = {"account": pane["account"], "conversation": pane["conversation"], "name": pane["name"]}
+        window["panes"].append({"folder": pane.get("cwd") or pane["path"], "claude": claude})
+    return [{"name": name, "windows": list(windows.values())} for name, windows in sessions.items()]
+
+
+def conversations(window):
+    return [pane["claude"]["conversation"] for pane in window["panes"] if pane["claude"]]
+
+
+def set_aside(server):
+    """At the start of a server: the tabs of the one before are now there to be opened again."""
+    last = load("now", None)
+    if not last or last["server"] == server:
+        return
+    windows = [window for session in last["sessions"] for window in session["windows"]]
+    if len(windows) > 1 or any(map(conversations, windows)):
+        save("before", [last, *load("before", [])][:KEPT])
+    os.remove(state_file("now"))
+
+
+def closed_tabs(panes):
+    """(saved at, server's number, session name, window) of the tabs that can be opened
+    again, newest first. A conversation is listed once, and not while it is open."""
+    known = {pane.get("conversation") for pane in panes}
+    found = []
+    for number, server in enumerate(load("before", [])):
+        for session in server["sessions"]:
+            for window in session["windows"]:
+                ids = conversations(window)
+                if ids and known.issuperset(ids) or not ids and number:
+                    continue
+                known.update(ids)
+                found.append((server["saved_at"], number, session["name"], window))
+    return found
+
+
+def can_open(tab):
+    return all(os.path.isdir(pane["folder"]) for pane in tab[3]["panes"])
 
 
 def loop():
-    started_from = os.stat(__file__).st_mtime
-    seen, drawn, printed, handed_over, dropped = {}, {}, None, None, None
-    while os.stat(__file__).st_mtime == started_from:  # edited: exit, tmux starts it again
-        panes, agents, discarded = snapshot(seen, time.time())
-        if panes is None:
-            return
-        if dropped is not None and any(count != dropped.get(name, "0") for name, count in discarded.items()):
-            redraw_pictures(agents)
-        dropped = discarded
-        counts = [(state, sum(pane["state"] == state for pane in agents)) for state in ORDER if state != "idle"]
-        totals = " ".join(f"{dot(state)}{count}" for state, count in counts if count)
-        want = window_labels(panes, agents, totals)
-        for window, value in want.items():
-            if drawn.get(window) != value:
-                tmux("set", "-wq", "-t", window, "@ai", value[0], ";", "set", "-wq", "-t", window, "@ai_name", value[1])
-        drawn = want
-        states = [(pane["id"], pane["state"]) for pane in agents]
-        if states != handed_over:  # the picker is another process: give it `seen`
-            tmux("set", "-gq", "@ai_seen", json.dumps(seen))
-            handed_over = states
-        if totals != printed:
-            print(totals, flush=True)
-            printed = totals
-        time.sleep(1)
+    edited = os.stat(__file__).st_mtime
+    only_one = open(os.environ["TMUX"].split(",")[0] + ".ai-status", "w")
+    try:
+        fcntl.flock(only_one, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return
+    left = (line.split("=", 1) for line in (tmux("showenv", "-gh") or "").splitlines())
+    shown = {name: value for name, value in left if name.startswith("ai_")}
+    seen = json.loads(shown.get("ai_seen") or "{}")
+    texts, states, dropped, clients, look_at, failed = {}, None, None, {}, 0, 0
+    iterm = ITerm() if os.path.exists(IT2) else None
+    now_tabs, since, saved_tabs, server = None, 0, None, None
+    while True:
+        now = time.time()
+        if now >= look_at:
+            if os.stat(__file__).st_mtime != edited:
+                os.execv(__file__, [__file__])
+            panes, agents, clients = snapshot(seen, now)
+            if panes is None:  # still starting, or gone
+                failed += 1
+                if failed == 5:
+                    if iterm:
+                        iterm.tell([], {})
+                    return
+                time.sleep(1)
+                continue
+            failed = 0
+            if dropped is not None and any(count != dropped.get(name, (None, "0"))[1] for name, (_, count) in clients.items()):
+                redraw_pictures(agents)
+            dropped, look_at = clients, now + 1
+            if iterm:
+                iterm.tell(agents, {name: session for name, (session, _) in clients.items()})
+            handed_over = texts.get("ai_seen")
+            if panes and panes[0]["server"] != server:
+                if server:  # tmux was closed and started again at once: this loop is the old one's
+                    os.execv(__file__, [__file__])
+                server = panes[0]["server"]
+                set_aside(server)
+            if panes and tabs(panes) != now_tabs:
+                now_tabs, since = tabs(panes), now
+            elif now_tabs != saved_tabs and now - since >= STEADY:
+                save("now", {"server": server, "saved_at": now, "sessions": now_tabs})
+                saved_tabs = now_tabs
+            hint = ""
+            if server and now - int(server.split(".")[1]) < HINT and load("asked", "") != server:
+                count = sum(tab[1] == 0 and can_open(tab) for tab in closed_tabs(panes))
+                hint = f"mở lại {count} tab: C-Space R" if count else ""
+            texts, working = bar(panes, agents, usage(now), hint)
+            now_states = [(agent["id"], agent["state"]) for agent in agents]
+            # The picker is another process: give it `seen`.
+            texts["ai_seen"] = handed_over if now_states == states else json.dumps(seen)
+            states = now_states
+        moving = frames(now, texts, working) if clients else {}
+        show(shown, {**texts, **moving}, clients)
+        shown = {**texts, **moving}
+        time.sleep(TICK if moving else 1)
 
 
 def ago(seconds):
@@ -259,43 +531,257 @@ def ago(seconds):
     return f"{int(max(seconds, 0))}s"
 
 
-def pick(client):
-    now = time.time()
+class ITerm:
+    """The status of the iTerm2 sessions this tmux server is shown in: iTerm2 has it on
+    its tabs and in its Cockpit. It cannot see it by itself, Claude Code in tmux does not tell it."""
+
+    def __init__(self):
+        self.sessions, self.told, self.telling = {}, {}, []  # client -> iTerm2's id of it, -> what it shows
+
+    def tell(self, agents, clients):
+        """`clients`: client name -> its tmux session. Waits for nothing but a new client's id."""
+        if any(process.poll() is None for process in self.telling):
+            return
+        self.telling = []
+        for client in clients.keys() - self.sessions.keys():
+            out = subprocess.run([IT2, "session", "list"], capture_output=True, text=True).stdout
+            self.sessions[client] = next((line.split("\t")[0] for line in out.splitlines() if line.endswith("\t" + client)), None)
+        for client in set(self.sessions) - clients.keys():
+            self.show(client, ("", "", ""))
+            del self.sessions[client]
+            self.told.pop(client, None)
+        for client, session in clients.items():
+            self.show(client, self.status([agent for agent in agents if agent["session"] == session]))
+
+    def status(self, agents):
+        if not agents:
+            return "", "", ""
+        states = [agent["state"] for agent in agents]
+        first, *others = [state for state in ORDER if state in states]
+        names = ", ".join(agent["name"] for agent in agents if agent["state"] == first)
+        counts = [f"{states.count(state)} {STATES[state][2]}" for state in others if state != "idle"]
+        return (*IN_ITERM[first], " · ".join([names, *counts]))
+
+    def show(self, client, status):
+        if self.sessions[client] and self.told.get(client) != status:
+            text, colour, detail = status
+            self.told[client] = status
+            options = ["--status", text, "--dot-color", colour, "--text-color", colour, "--detail", detail]
+            self.telling.append(subprocess.Popen([IT2, "session", "set-status", "-s", self.sessions[client], *options], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+
+
+def seen_so_far():
     try:
-        seen = json.loads(tmux("show", "-gqv", "@ai_seen") or "{}")
+        return json.loads((tmux("showenv", "-gh", "ai_seen") or "=").split("=", 1)[1] or "{}")
     except ValueError:
-        seen = {}
-    _, agents, _ = snapshot(seen, now)
-    rows = []
+        return {}
+
+
+def rows():
+    now = time.time()
+    _, agents, _ = snapshot(seen_so_far(), now)
+    lines = []
     for pane in sorted(agents or [], key=lambda pane: (ORDER.index(pane["state"]), -pane["since"])):
-        glyph, colour, label = STATES[pane["state"]]
+        shapes, colour, label = STATES[pane["state"]]
         label = WAITING_FOR.get(pane["waiting_for"], pane["waiting_for"]) or label
-        folder = os.path.basename(pane["cwd"])
-        rows.append(
-            f"{pane['id']}\t\033[38;5;{colour[6:]}m{glyph} {label[:18]:<18}\033[0m "
-            f"{ago(now - pane['since']):>4}  {pane['place']:<8} {folder[:14]:<14} {pane['name']}"
+        folder = os.path.basename(working_in(pane["record"])[0])
+        age = now - pane["since"]
+        lines.append(
+            f"{pane['id']}\t{pane['since']}\t\033[38;5;{colour[6:]}m{shapes[0]} {label[:18]:<18}\033[0m "
+            f"{ago(age) if age >= 60 else '<1m':>4}  {pane['place']:<8} {pane['account'][:8]:<8} {folder[:14]:<14} {pane['name']}"
         )
-    if not rows:
-        rows = ["\tKhông có Claude nào đang chạy trong tmux"]
-    chosen = subprocess.run(
-        ["fzf", "--ansi", "--delimiter=\t", "--with-nth=2..", "--no-sort", "--layout=reverse", "--info=hidden", "--prompt=❯ "],
-        input="\n".join(rows), stdout=subprocess.PIPE, text=True,
-    ).stdout.split("\t")[0]
+    return "\n".join(lines or ["\t\tKhông có Claude nào đang chạy trong tmux"])
+
+
+def changes(path):
+    """Tells fzf to take the list again if it changed. Not each time: fzf drops the keys
+    pressed while it takes a list, so that must also be quick."""
+    new = rows()
+    with open(path) as file:
+        if file.read() == new:
+            return
+    with open(f"{path}.{os.getpid()}", "w") as file:
+        file.write(new)
+    os.replace(file.name, path)
+    print(f"reload-sync(cat {shlex.quote(path)})")
+
+
+def screen(pane, lines):
+    """The last lines a pane shows, its pictures left out."""
+    text = re.sub("\u2800[^\u2800\\s\033]*", " ", tmux("capture-pane", "-ep", "-t", pane) or "")
+    shown = text.rstrip().split("\n")
+    return "\n".join(line + "\033[0m" for line in shown[-lines:])
+
+
+def usage_lines():
+    now = time.time()
+    return "\n".join(
+        f"{account:<9} 5 giờ {round(five):>3}%{f' (còn {ago(five_reset - now)})' if five_reset > now else '':<12}"
+        f" 7 ngày {round(seven):>3}% (còn {ago(seven_reset - now)})"
+        for account, five, five_reset, seven, seven_reset in usage(now)
+    )
+
+
+def pick(client):
+    me = shlex.quote(__file__)
+    keys = "Enter tới tab · Ctrl-Y chọn dòng đang sáng (duyệt) · Ctrl-N từ chối · Tab nhắn"
+    with tempfile.TemporaryDirectory() as folder:
+        path, listed = f"{folder}/rows", rows()
+        with open(path, "w") as file:
+            file.write(listed)
+        again = f"refresh-preview+bg-transform({me} changes {shlex.quote(path)})"
+        chosen = subprocess.run(
+            [
+                "fzf", "--ansi", "--delimiter=\t", "--with-nth=3..", "--no-sort", "--layout=reverse", "--info=hidden", "--prompt=❯ ",
+                "--track", "--id-nth=1", "--header=" + "\n".join(filter(None, [usage_lines(), keys])),
+                f"--preview={me} screen {{1}}", "--preview-window=down,65%,border-top,nowrap",
+                f"--bind=every(2):{again}",
+                f"--bind=ctrl-y:execute-silent({me} answer {{1}} {{2}} Enter)+{again}",
+                f"--bind=ctrl-n:execute-silent({me} answer {{1}} {{2}} Escape)+{again}",
+                f"--bind=tab:execute({me} reply {{1}} {{2}})+{again}",
+            ],
+            input=listed, stdout=subprocess.PIPE, text=True,
+        ).stdout.split("\t")[0]
     if chosen:
         tmux("switch-client", *(["-c", client] if client else []), "-t", chosen)
 
 
-def main(command="", client=""):
-    if command == "pick":
-        pick(client)
-    elif command == "redraw":
+def agent_on(pane, since):
+    """The Claude in a pane, if it still is where the list showed it."""
+    _, agents, _ = snapshot(seen_so_far(), time.time())
+    return next((agent for agent in agents or [] if agent["id"] == pane and str(agent["since"]) == since), None)
+
+
+def answer(pane, since, key):
+    """One key for a prompt. Not when the prompt changed since the list showed it."""
+    agent = agent_on(pane, since)
+    if agent and agent["state"] == "waiting":
+        tmux("send-keys", "-t", pane, key)
+    else:
+        tmux("display-message", "Claude này không còn chờ câu đó, chưa gửi gì.")
+
+
+def draft(pane):
+    """What is already typed in Claude's prompt box, between its two lines."""
+    lines = (tmux("capture-pane", "-ep", "-t", pane) or "").split("\n")
+    plain = [re.sub(r"\033\[[0-9;]*m", "", line) for line in lines]
+    rules = [index for index, line in enumerate(plain) if line.startswith("─" * 20)]
+    if len(rules) < 2:
+        return ""
+    box = "\n".join(lines[rules[-2] + 1 : rules[-1]])
+    box = re.sub(r"\033\[(?:2|38;5;24\d)m[^\033]*", "", box)  # grey: the example Claude shows in an empty box
+    return re.sub(r"\033\[[0-9;]*m", "", box).replace("❯", "").strip()
+
+
+def reply(pane, since):
+    agent = agent_on(pane, since)
+    print("\033[2J\033[H" + screen(pane, max(os.get_terminal_size().lines - 6, 5)) + "\n")
+    if not agent:
+        input("Claude này vừa đổi trạng thái. Enter để quay lại.")
+        return
+    waiting = agent["state"] == "waiting"
+    print(f"\033[1m{agent['name']}\033[0m")
+    try:
+        text = input("Số của lựa chọn (trống = thôi): " if waiting else "Nhắn (trống = thôi): ").strip()
+    except (EOFError, KeyboardInterrupt):
+        return
+    if not text:
+        return
+    now = agent_on(pane, since) if waiting else True
+    if waiting and not (now and re.fullmatch("[1-9]", text)):
+        input("Chưa gửi: cần một số từ 1 đến 9, và câu hỏi phải còn đó. Enter để quay lại.")
+    elif not waiting and draft(pane):
+        input("Chưa gửi: ô nhập của tab đó đang có chữ gõ dở. Enter để quay lại.")
+    else:
+        tmux("send-keys", "-t", pane, "-l", text)
+        if not waiting:
+            time.sleep(0.2)  # else Claude takes the Enter for a part of a paste
+            tmux("send-keys", "-t", pane, "Enter")
+
+
+def command(claude):
+    """What opens a conversation again, as it would be typed."""
+    account, conversation = claude["account"], claude["conversation"]
+    config = f"{HOME}/.claude-accounts/{account}/config" if account else f"{HOME}/.claude"
+    start = f"cc {shlex.quote(account)}" if account else "claude"
+    return f"{start} --resume {shlex.quote(conversation)}" if transcript(conversation, config) else start
+
+
+def open_tab(session, window, size):
+    """The window as it was, its conversations going on, at the end of its session."""
+    first, *others = window["panes"]
+    ids = ["-dP", "-F", "#{window_id} #{pane_id}", "-c", first["folder"]] + (["-n", window["name"]] if window["name"] else [])
+    if tmux("has-session", "-t", f"={session}") is None:
+        made = tmux("new-session", "-s", session, "-x", size[0], "-y", size[1], *ids)
+    else:
+        made = tmux("new-window", "-t", f"={session}:", *ids)
+    if not made:
+        return False
+    window_id, pane_id = made.split()
+    opened = [pane_id]
+    for pane in others:
+        opened.append((tmux("split-window", "-dP", "-F", "#{pane_id}", "-t", opened[-1], "-c", pane["folder"]) or "").strip())
+        tmux("select-layout", "-t", window_id, "tiled")
+    if others:
+        tmux("select-layout", "-t", window_id, window["layout"])
+    for pane, pane_id in zip(window["panes"], opened):
+        if pane["claude"] and pane_id:
+            tmux("send-keys", "-t", pane_id, "-l", command(pane["claude"]))
+            tmux("send-keys", "-t", pane_id, "Enter")
+    return True
+
+
+def restore(client):
+    panes, _, _ = snapshot({}, time.time())
+    if panes:
+        save("asked", panes[0]["server"])
+    closed = closed_tabs(panes or [])
+    there = [tab for tab in closed if can_open(tab)]
+    lines = []
+    for index, (saved_at, _, session, window) in enumerate(there):
+        claudes = [pane["claude"] for pane in window["panes"] if pane["claude"]]
+        what = " + ".join(claude["name"] for claude in claudes) or window["name"] or "shell"
+        account = claudes[0]["account"] if claudes else ""
+        folder = window["panes"][0]["folder"].replace(HOME, "~")
+        when = time.strftime("%d/%m %H:%M", time.localtime(saved_at))
+        lines.append(f"{index}\t{when}  {session[:10]:<10} {'✻' if claudes else ' '} {account[:8]:<8} {what}  \033[2m{folder}\033[0m")
+    header = "Enter mở lại các tab đã đánh dấu · Tab bỏ hoặc thêm dấu · Esc thôi"
+    if len(there) < len(closed):
+        header += f"\nBỏ qua {len(closed) - len(there)} tab có thư mục không còn"
+    if not lines:
+        lines = ["\tKhông có tab nào để mở lại"]
+    newest = sum(number == there[0][1] for _, number, _, _ in there) if there else 0
+    chosen = subprocess.run(
+        [
+            "fzf", "--ansi", "--multi", "--sync", "--delimiter=\t", "--with-nth=2..", "--no-sort", "--layout=reverse", "--info=hidden",
+            "--prompt=❯ ", "--marker=✓ ", f"--header={header}", "--bind=tab:toggle+down",
+            "--bind=start:" + "+".join(["select+down"] * newest + ["first"]),
+        ],
+        input="\n".join(lines), stdout=subprocess.PIPE, text=True,
+    ).stdout
+    picked = [there[int(line.split("\t")[0])] for line in chosen.splitlines() if line.split("\t")[0]]
+    size = (tmux("display-message", *(["-c", client] if client else []), "-p", "#{client_width} #{client_height}") or "").split()
+    opened = [window for _, _, session, window in picked if open_tab(session, window, size if len(size) == 2 else ("120", "40"))]
+    before = load("before", [])
+    for server in before:
+        for session in server["sessions"]:
+            session["windows"] = [window for window in session["windows"] if window not in opened]
+    save("before", [server for server in before if any(session["windows"] for session in server["sessions"])])
+
+
+def main(command="", *args):
+    if command == "redraw":
         redraw_pictures(snapshot({}, time.time())[1] or [])
+    elif command == "screen":
+        print(screen(args[0], int(os.environ.get("FZF_PREVIEW_LINES", 40))))
+    elif command:
+        {"folders": folders, "pick": pick, "changes": changes, "answer": answer, "reply": reply, "restore": restore}[command](*args)
     else:
         loop()
 
 
 if __name__ == "__main__":
     try:
-        main(*sys.argv[1:3])
+        main(*sys.argv[1:])
     except (BrokenPipeError, KeyboardInterrupt, FileNotFoundError):
         pass

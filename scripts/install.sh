@@ -26,6 +26,7 @@ symlink "$DOTFILES/tmux/.tmux.conf"       "$HOME/.tmux.conf"
 symlink "$DOTFILES/tmux/.tmux.conf.local" "$HOME/.tmux.conf.local"
 symlink "$DOTFILES/tmux/.tmux.conf.vim"   "$HOME/.tmux.conf.vim"
 symlink "$DOTFILES/tmux/ai-status"        "$HOME/.local/bin/tmux-ai"
+symlink "$DOTFILES/tmux/worktrees"        "$HOME/.local/bin/tmux-worktrees"
 
 echo "==> Tmuxinator"
 symlink "$DOTFILES/tmuxinator" "$HOME/.config/tmuxinator"
