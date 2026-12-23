@@ -2,7 +2,8 @@
 """Status of every Claude Code session running in this tmux server.
 
 ai-status          loop for `#(...)` in status-right: writes the window options
-                   @ai (one dot per Claude pane) and @ai_name, prints the totals
+                   @ai (one dot per Claude pane) and @ai_name (the session's
+                   name, cut to its share of the bar), prints the totals
 ai-status pick C   fzf list of the sessions; Enter moves tmux client C there
 ai-status redraw   makes the Claude panes on screen send their pictures again
 
@@ -13,9 +14,11 @@ internal to Claude Code, so an unknown status is drawn as idle, never an error.
 import glob
 import json
 import os
+import re
 import subprocess
 import sys
 import time
+import unicodedata
 
 HOME = os.path.expanduser("~")
 SESSION_FILES = os.environ.get(
@@ -32,6 +35,7 @@ STATES = {
 }
 ORDER = list(STATES)
 WAITING_FOR = {"permission prompt": "chờ duyệt", "input needed": "chờ trả lời"}
+MIN_TITLE = 6  # columns; with less room than that for each, tmux scrolls the tabs
 FROM_CLAUDE = {"busy": "working", "waiting": "waiting", "shell": "background"}
 
 
@@ -46,23 +50,24 @@ def list_panes():
     `visible`: its window is on a terminal; `watched`: on one that has the focus.
     """
     out = tmux(
-        "list-clients", "-F", "client\t#{session_id}\t#{client_flags}\t#{client_name}\t#{client_discarded}", ";",
+        "list-clients", "-F", "client\t#{session_id}\t#{client_flags}\t#{client_name}\t#{client_discarded}\t#{client_width}", ";",
         "list-panes", "-a", "-F",
-        "pane\t#{pane_id}\t#{pane_tty}\t#{window_id}\t#{session_name}:#{window_index}\t#{session_id}\t#{window_active}\t#{pane_active}\t#{pane_in_mode}",
+        "pane\t#{pane_id}\t#{pane_tty}\t#{window_id}\t#{session_name}:#{window_index}\t#{session_id}\t#{window_active}\t#{pane_active}\t#{pane_in_mode}\t#{window_width}\t#{window_name}",
     )
     if out is None:
         return None, {}
-    attached, focused, discarded, panes = set(), set(), {}, []
+    focused, widths, discarded, panes = set(), {}, {}, []
     for kind, *fields in (line.split("\t") for line in out.splitlines()):
         if kind == "client":
-            attached.add(fields[0])
+            widths[fields[0]] = min(int(fields[4]), widths.get(fields[0], 9999))
             discarded[fields[2]] = fields[3]
             if "focused" in fields[1].split(","):
                 focused.add(fields[0])
         else:
-            pane = dict(zip(("id", "tty", "window", "place", "session", "window_active", "active", "in_mode"), fields))
-            pane["visible"] = pane["window_active"] == "1" and pane["session"] in attached
+            pane = dict(zip(("id", "tty", "window", "place", "session", "window_active", "active", "in_mode", "width", "window_name"), fields))
+            pane["visible"] = pane["window_active"] == "1" and pane["session"] in widths
             pane["watched"] = pane["visible"] and pane["session"] in focused
+            pane["bar"] = widths.get(pane["session"], int(pane["width"]))
             panes.append(pane)
     return panes, discarded
 
@@ -147,11 +152,77 @@ def snapshot(seen, now):
         record = sessions.get(pane["tty"])
         if record:
             pane["state"] = state_of(record, seen.setdefault(pane["id"], now))
-            pane["name"] = " ".join(str(record.get("name") or "claude").replace("#[", "[").split())
+            name = unicodedata.normalize("NFC", str(record.get("name") or "claude"))
+            pane["name"] = " ".join(name.replace("#[", "[").split())
             pane["since"] = record.get("statusUpdatedAt", 0) / 1000
             pane["waiting_for"] = record.get("waitingFor") or ""
             pane["cwd"] = str(record.get("cwd") or "")
     return panes, [pane for pane in panes if "state" in pane], discarded
+
+
+def columns(text):
+    """How many terminal columns a text takes, styles left out."""
+    text = re.sub(r"#\[[^]]*\]", "", text)
+    return sum(
+        0 if unicodedata.category(char) in ("Mn", "Me", "Cf") else 2 if unicodedata.east_asian_width(char) in "WF" else 1
+        for char in text
+    )
+
+
+def cut(text, width):
+    if columns(text) <= width:
+        return text
+    while text and columns(text) > width - 1:
+        text = text[:-1]
+    return text.rstrip() + "…"
+
+
+def share(wanted, room):
+    """Everyone gets what they want while it fits; else the short titles do, and
+    the long ones split what is left evenly."""
+    if sum(wanted) <= room:
+        return wanted
+    left, most, spare = room, MIN_TITLE, 0
+    for index, width in enumerate(sorted(wanted)):
+        most, spare = divmod(max(left, 0), len(wanted) - index)
+        if width > most:
+            break
+        left -= width
+    given = []
+    for width in wanted:
+        extra = 1 if width > most and spare > 0 else 0
+        spare -= extra
+        given.append(min(width, max(most + extra, MIN_TITLE)))
+    return given
+
+
+def window_labels(panes, agents, totals):
+    """window id -> (dots, title), the titles as wide as each session's bar allows.
+
+    Counts the columns of status-left, window-status-format and status-right in
+    .tmux.conf: change them together.
+    """
+    labels = {}
+    for session in {pane["session"] for pane in panes}:
+        windows = {pane["window"]: pane for pane in panes if pane["session"] == session}
+        first = next(iter(windows.values()))
+        session_name = first["place"].rsplit(":", 1)[0]
+        room = first["bar"] - (columns(session_name) + 3) - (columns(totals) + 1) - 2 - 1  # 2: the current tab's arrows
+        titles = {}
+        for window, pane in windows.items():
+            here = [agent for agent in agents if agent["window"] == window]
+            room -= len(pane["place"].rsplit(":", 1)[1]) + 3
+            if here:
+                urgent = min(here, key=lambda agent: ORDER.index(agent["state"]))
+                titles[window] = urgent["name"]
+                labels[window] = ("".join(dot(agent["state"]) for agent in here), "")
+                room -= len(here) + 1
+            else:
+                labels[window] = ("", "")
+                room -= columns(pane["window_name"])
+        for (window, title), width in zip(titles.items(), share([columns(title) for title in titles.values()], room)):
+            labels[window] = (labels[window][0], cut(title, width))
+    return labels
 
 
 def loop():
@@ -164,12 +235,9 @@ def loop():
         if dropped is not None and any(count != dropped.get(name, "0") for name, count in discarded.items()):
             redraw_pictures(agents)
         dropped = discarded
-        want = {pane["window"]: ("", "") for pane in panes}
-        for window in want:
-            here = [pane for pane in agents if pane["window"] == window]
-            if here:
-                urgent = min(here, key=lambda pane: ORDER.index(pane["state"]))
-                want[window] = ("".join(dot(pane["state"]) for pane in here), urgent["name"])
+        counts = [(state, sum(pane["state"] == state for pane in agents)) for state in ORDER if state != "idle"]
+        totals = " ".join(f"{dot(state)}{count}" for state, count in counts if count)
+        want = window_labels(panes, agents, totals)
         for window, value in want.items():
             if drawn.get(window) != value:
                 tmux("set", "-wq", "-t", window, "@ai", value[0], ";", "set", "-wq", "-t", window, "@ai_name", value[1])
@@ -178,11 +246,9 @@ def loop():
         if states != handed_over:  # the picker is another process: give it `seen`
             tmux("set", "-gq", "@ai_seen", json.dumps(seen))
             handed_over = states
-        totals = [(state, sum(pane["state"] == state for pane in agents)) for state in ORDER if state != "idle"]
-        line = " ".join(f"{dot(state)}{count}" for state, count in totals if count)
-        if line != printed:
-            print(line, flush=True)
-            printed = line
+        if totals != printed:
+            print(totals, flush=True)
+            printed = totals
         time.sleep(1)
 
 
