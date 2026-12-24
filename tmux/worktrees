@@ -6,8 +6,13 @@ worktrees CLIENT PANE   fzf list for the repository tmux pane PANE works in. Ent
 
 Nothing gets lost with a worktree: one with changes that are not committed, with
 commits that no branch has, or with a Claude Code at work is not removed. Its branch stays.
+
+A worktree often has local Postgres databases of its own. Which ones, the commands in
+Claude Code's transcripts say: DATABASE_URL and the folder they ran in. They are dropped
+only after a question of their own, and never while another worktree uses them.
 """
 
+import glob
 import json
 import os
 import re
@@ -18,12 +23,18 @@ import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 HOME = os.path.expanduser("~")
 TMUX_AI = os.environ.get("TMUX_AI", f"{HOME}/.local/bin/tmux-ai")
 PLAIN, RED, GREEN, ORANGE, BLUE, GREY, END = "", "\033[38;5;217m", "\033[38;5;120m", "\033[38;5;215m", "\033[38;5;110m", "\033[38;5;245m", "\033[0m"
 JUST_USED = 6 * 3600  # seconds; a merged worktree touched since then may still be in use
 SHELLS = {"zsh", "bash", "sh", "fish", "tmux", "login"}
+TRANSCRIPTS = os.environ.get("WORKTREES_TRANSCRIPTS", f"{HOME}/.claude/projects")
+DATABASE = re.compile(r"""DATABASE_URL=["']?postgres(?:ql)?://(?:[^/\s"'@]*@)?(?:localhost|127\.0\.0\.1)?(?::\d+)?/(\w+)""")
+FOLDER = re.compile(r"""(?:~|/Users|/home|/private|/tmp)/[^\s;&|<>"'`$()]+""")
+CD = re.compile(r"""(?:^|[\s;&(])cd\s+("[^"]*"|'[^']*'|[^\s;&|)]+)""")
+SET = re.compile(r"""\b([A-Za-z_]\w*)=("[^"]*"|'[^']*'|[^\s;&|)]+)""")
 REBUILT = re.compile(r"(^|/)(node_modules|log|tmp/(cache|pids|sockets)|coverage|__pycache__|\.DS_Store)(/|$)")
 
 
@@ -161,6 +172,147 @@ def examined(repo, paths=None):
         return list(pool.map(lambda tree: examine(tree, base, pulls, own(claudes, tree["path"]), own(running, tree["path"])), trees))
 
 
+def spelled_out(command):
+    """The command with the variables that it sets itself filled in."""
+    values = {}
+
+    def fill(text):
+        return re.sub(r"\$(?:\{(\w+)\}|(\w+))", lambda name: values.get(name[1] or name[2], name[0]), text)
+
+    for name, value in SET.findall(command):
+        values[name] = fill(value.strip("\"'"))
+    return fill(command)
+
+
+def database_users():
+    """database -> {folder a command that named it speaks of: whether the command ran there}."""
+    found = {}
+    out = run("rg", "--no-config", "-uuu", "--no-filename", "--no-line-number", '"type":"tool_use".*DATABASE_URL=', TRANSCRIPTS, timeout=60)
+    for line in (out or "").splitlines():
+        try:
+            entry = json.loads(line)
+            uses = [block["input"] for block in entry["message"]["content"] if block["type"] == "tool_use"]
+        except (KeyError, TypeError, ValueError):
+            continue
+        for command in (spelled_out(str(use.get("command") or "")) for use in uses):
+            names = set(DATABASE.findall(command))
+            if not names:
+                continue
+            start = entry.get("cwd") or "/"
+            folders = dict.fromkeys((os.path.expanduser(folder.rstrip(",.:#")) for folder in FOLDER.findall(command)), False)
+            moves = list(CD.finditer(command))
+            for move in moves:
+                folders[os.path.normpath(os.path.join(start, os.path.expanduser(move[1].strip("\"'"))))] = True
+            if not moves or moves[0].start() > command.index("DATABASE_URL"):
+                folders[start] = True
+            for name in names:
+                for folder, ran in folders.items():
+                    found.setdefault(name, {})[folder] = ran or found.get(name, {}).get(folder, False)
+    return found
+
+
+def psql(statement):
+    """On this computer's own server only, whatever PGHOST says."""
+    env = {name: value for name, value in os.environ.items() if name not in ("PGHOST", "PGHOSTADDR", "PGSERVICE", "PGDATABASE")}
+    try:
+        return subprocess.run(["psql", "-wXAtq", "-F", "\t", "-d", "postgres", "-c", statement], capture_output=True, text=True, env=env, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def databases(repo):
+    """The databases that the repository's worktrees use or used: who does now, and the names of those that are gone."""
+    listing = psql("select datname, pg_database_size(oid), (select count(*) from pg_stat_activity where datid = d.oid) from pg_database d where datname ~ '^\\w+$' and not datistemplate")
+    if not listing or listing.returncode:
+        return []
+    trees = [tree["path"] for tree in listed(repo)]
+    main, configured, written = trees[0], set(), []
+    for tree in trees:
+        for path in [f"{tree}/config/database.yml", *glob.glob(f"{glob.escape(tree)}/.env*")]:
+            try:
+                with open(path) as file:
+                    text = file.read()
+            except (OSError, UnicodeDecodeError):
+                continue
+            if path.endswith(".yml"):
+                configured.update(re.findall(r"^\s*database:\s*(\w+)", text, re.M))  # what every checkout uses by default
+            for name in DATABASE.findall(text):
+                written.append((name, tree))
+    uses = database_users()
+    for name, tree in written:
+        uses.setdefault(name, {})[tree] = True
+    found = []
+    for name, size, connected in (line.split("\t") for line in listing.stdout.splitlines()):
+        first = name if name in uses else re.sub(r"_\d\d?$", "", name)  # parallel tests: <database>_1, _2…
+        if first in configured or first not in uses:
+            continue
+        users, gone = set(), set()
+        for folder, ran in uses[first].items():
+            tree = max((tree for tree in trees if inside(folder, tree) or tree.startswith(folder + " ")), key=len, default=None)
+            lost = re.match(re.escape(main) + r"/\.claude/worktrees/([^/,:#]+)", folder)
+            if tree == main and lost:
+                gone.add(lost[1])
+            elif tree and (tree != main or ran):  # many commands only take a file from the main folder
+                users.add(tree)
+            elif not tree and ran:
+                users.update(place for place in [folder, *map(str, Path(folder).parents)] if os.path.exists(f"{place}/.git"))
+        if users or gone:
+            found.append({"name": name, "first": first, "size": int(size), "connected": connected != "0", "users": users, "gone": gone})
+    return found
+
+
+def megabytes(items):
+    return f"{sum(item['size'] for item in items) / 1e6:.0f} MB"
+
+
+def grouped(items):
+    """(name, its databases): one for a database and its parallel copies."""
+    groups = {}
+    for item in items:
+        groups.setdefault(item["first"], []).append(item)
+    return sorted(groups.items())
+
+
+def drop(items):
+    """Asks, then drops them."""
+    for first, group in grouped(items):
+        print(f"{ORANGE}Xoá{END}      {first}{f' và {len(group) - 1} bản _số' if len(group) > 1 else ''}   {GREY}{megabytes(group)}{END}")
+    print(f"\nXoá hẳn {len(items)} database ({megabytes(items)}) trên máy này. Dữ liệu trong đó không lấy lại được.")
+    if input("Gõ y rồi Enter để xoá, chỉ Enter để giữ: ").strip().lower() != "y":
+        print("Đã giữ lại.")
+        return
+    failed = []
+    for item in items:
+        done = psql(f'drop database "{item["name"]}"')
+        if not done or done.returncode:
+            failed.append(f"{item['name']}: {done.stderr.strip().splitlines()[0] if done else 'psql không trả lời'}")
+    print(f"Đã xoá {len(items) - len(failed)} database.")
+    print("\n".join(f"{RED}Chưa xoá{END} {line}" for line in failed[:8]))
+
+
+def left_over(repo):
+    """The databases of worktrees that are gone: a list to choose from."""
+    print("\033[2J\033[HĐang tìm database của các worktree đã xoá…")
+    groups = dict(grouped(item for item in databases(repo) if not item["users"] and not item["connected"]))
+    print("\033[2J\033[H", end="")
+    if not groups:
+        input("Không có database nào của worktree đã xoá. Enter để quay lại.")
+        return
+    lines = [
+        f"{first}\t{first[:34]:<34} {len(group):>3} database {megabytes(group):>8}   {GREY}của {', '.join(sorted(group[0]['gone']))}{END}"
+        for first, group in groups.items()
+    ]
+    header = "Database của các worktree đã xoá\nTab đánh dấu · Ctrl-A đánh dấu hết · Enter xoá các dòng đã đánh dấu (có hỏi lại) · Esc thôi"
+    chosen = subprocess.run(
+        ["fzf", "--ansi", "--exact", "--multi", "--delimiter=\t", "--with-nth=2..", "--no-sort", "--layout=reverse", "--info=inline-right", "--prompt=❯ ", "--marker=✓ ", f"--header={header}", "--bind=ctrl-a:select-all", "--bind=tab:toggle+down"],
+        input="\n".join(lines), stdout=subprocess.PIPE, text=True,
+    ).stdout
+    items = [item for line in chosen.splitlines() for item in groups[line.split("\t")[0]]]
+    if items:
+        drop(items)
+        input("\nXong. Enter để quay lại.")
+
+
 def row(tree):
     used = ago(time.time() - tree["used"]) if tree.get("used") else ""
     busy = f"▶{len(tree['running'])}" if tree.get("running") else ""
@@ -229,6 +381,7 @@ def stop(running):
 
 def remove(repo, *paths):
     print("\033[2J\033[HĐang kiểm tra lại…")
+    known = ThreadPoolExecutor(1).submit(databases, repo)  # takes some seconds; asked for only at the end
     trees = examined(repo, set(paths))
     print("\033[2J\033[H", end="")
     kept, going = [tree for tree in trees if tree["why_not"]], [tree for tree in trees if not tree["why_not"]]
@@ -251,6 +404,7 @@ def remove(repo, *paths):
             return
     except (EOFError, KeyboardInterrupt):
         return
+    removed = set()
     for tree in going:
         name = os.path.basename(tree["path"])
         print(f"{name}… ", end="", flush=True)
@@ -259,6 +413,16 @@ def remove(repo, *paths):
             continue
         done = subprocess.run(["git", "-C", repo, "worktree", "remove", tree["path"]], capture_output=True, text=True)
         print("đã xoá" if done.returncode == 0 else f"{RED}chưa xoá: {done.stderr.strip().splitlines()[-1]}{END}")
+        if done.returncode == 0:
+            removed.add(tree["path"])
+    print("" if known.done() else "\nĐang tìm database của chúng…")
+    theirs = [item for item in known.result() if item["users"] & removed]
+    free = [item for item in theirs if item["users"] <= removed and not item["connected"]]
+    for first, group in grouped(item for item in theirs if item not in free):
+        others = ", ".join(sorted(os.path.basename(tree) for tree in group[0]["users"] - removed))
+        print(f"{GREY}Giữ database {first}: {f'{others} còn dùng' if others else 'đang có kết nối'}{END}")
+    if free:
+        drop(free)
     input("\nXong. Enter để quay lại.")
 
 
@@ -273,13 +437,14 @@ def pick(client, pane):
     with tempfile.TemporaryDirectory() as kept:
         path = f"{kept}/rows"
         again = f"bg-transform({me} refresh {shlex.quote(repo)} {shlex.quote(path)})"
-        header = f"{os.path.basename(repo)}\nEnter mở · Tab đánh dấu · Ctrl-X dọn các dòng đã đánh dấu · gõ \"dọn\" rồi Ctrl-A để đánh dấu mọi dòng dọn được"
+        header = f"{os.path.basename(repo)}\nEnter mở · Tab đánh dấu · Ctrl-X dọn các dòng đã đánh dấu · gõ \"dọn\" rồi Ctrl-A để đánh dấu mọi dòng dọn được\nCtrl-D xoá database của các worktree đã xoá"
         chosen = subprocess.run(
             [
                 "fzf", "--ansi", "--exact", "--multi", "--delimiter=\t", "--with-nth=2..", "--no-sort", "--layout=reverse", "--info=inline-right", "--prompt=❯ ",
                 "--marker=✓ ", "--track", "--id-nth=1", f"--header={header}", f"--preview={me} about {{1}}", "--preview-window=down,45%,border-top,nowrap",
                 f"--bind=start:{again}", "--bind=ctrl-a:select-all", "--bind=tab:toggle+down",
                 f"--bind=ctrl-x:execute({me} remove {shlex.quote(repo)} {{+1}})+clear-selection+clear-query+{again}",
+                f"--bind=ctrl-d:execute({me} left_over {shlex.quote(repo)})",
             ],
             input=rows(trees), stdout=subprocess.PIPE, text=True, env={**os.environ, "WORKTREES_PULLS": f"{kept}/pulls"},
         ).stdout.split("\t")[0]
@@ -289,7 +454,7 @@ def pick(client, pane):
 
 if __name__ == "__main__":
     os.chdir("/")  # else it counts itself among the processes of the folder it was started in
-    commands = {"refresh": refresh, "about": about, "remove": remove}
+    commands = {"refresh": refresh, "about": about, "remove": remove, "left_over": left_over}
     try:
         if sys.argv[1] in commands:
             commands[sys.argv[1]](*sys.argv[2:])

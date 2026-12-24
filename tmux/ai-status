@@ -36,7 +36,7 @@ SESSION_FILES = os.environ.get(
 IT2 = os.environ.get("AI_STATUS_IT2", "/Applications/iTerm.app/Contents/Resources/utilities/it2")
 # iTerm2's own words and colours; it sorts its Cockpit by them.
 IN_ITERM = {
-    "waiting": ("waiting", "#0a84ff"), "done": ("done", "#30d158"), "working": ("working", "#ff9500"),
+    "waiting": ("waiting", "#0a84ff"), "failed": ("failed", "#ff453a"), "done": ("done", "#30d158"), "working": ("working", "#ff9500"),
     "background": ("background", "#bf5af2"), "idle": ("idle", "#30d158"),
 }
 
@@ -45,6 +45,7 @@ IN_ITERM = {
 # as it does in Claude Code: its star, and a light that runs through the title.
 STATES = {
     "waiting": ("◆", "colour217", "chờ anh"),
+    "failed": ("✗", "colour203", "bị lỗi, chưa xem"),
     "done": ("✓", "colour120", "xong, chưa xem"),
     "working": ("✢✳✶✻✽✻✶✳", "colour215", "đang chạy"),
     "background": ("◐◓◑◒", "colour183", "lệnh nền"),
@@ -58,6 +59,9 @@ PLAIN, LIT = (238, 238, 238), (255, 160, 60)
 FLASH = 0.6  # seconds a waiting tab is lit, then unlit
 ORDER = list(STATES)
 WAITING_FOR = {"permission prompt": "chờ duyệt", "input needed": "chờ trả lời"}
+WHY_FAILED = {"rate_limit": "hết hạn mức", "authentication_failed": "cần đăng nhập", "overloaded": "máy chủ quá tải"}
+LONG = float(os.environ.get("AI_STATUS_LONG", 30))  # seconds; a shorter shell command is not worth a mark
+NOTIFY = os.environ.get("AI_STATUS_NOTIFY", "/usr/bin/osascript")
 MIN_TITLE = 6  # columns; with less room than that for each, tmux scrolls the tabs
 STEADY = 10  # seconds the tabs must stay the same to be saved: a shutdown closes them one by one
 KEPT = 5  # earlier servers whose tabs can still be opened again
@@ -81,7 +85,7 @@ def list_panes():
     out = tmux(
         "list-clients", "-F", "client\t#{session_id}\t#{client_flags}\t#{client_name}\t#{client_discarded}\t#{client_width}", ";",
         "list-panes", "-a", "-F",
-        "pane\t#{pane_id}\t#{pane_tty}\t#{window_id}\t#{session_name}:#{window_index}\t#{session_id}\t#{window_active}\t#{pane_active}\t#{pane_in_mode}\t#{window_width}\t#{window_name}\t#{automatic-rename}\t#{window_layout}\t#{pane_current_path}\t#{pane_floating_flag}\t#{pid}.#{start_time}",
+        "pane\t#{pane_id}\t#{pane_tty}\t#{window_id}\t#{session_name}:#{window_index}\t#{session_id}\t#{window_active}\t#{pane_active}\t#{pane_in_mode}\t#{window_width}\t#{window_name}\t#{automatic-rename}\t#{window_layout}\t#{pane_current_path}\t#{pane_floating_flag}\t#{pid}.#{start_time}\t#{pane_command_running}\t#{pane_command_duration}\t#{pane_command_end_time}\t#{pane_command_status}",
     )
     if out is None:
         return None, {}
@@ -93,7 +97,7 @@ def list_panes():
             if "focused" in fields[1].split(","):
                 focused.add(fields[0])
         else:
-            pane = dict(zip(("id", "tty", "window", "place", "session", "window_active", "active", "in_mode", "width", "window_name", "auto_name", "layout", "path", "floating", "server"), fields))
+            pane = dict(zip(("id", "tty", "window", "place", "session", "window_active", "active", "in_mode", "width", "window_name", "auto_name", "layout", "path", "floating", "server", "running", "took", "ended", "status"), fields))
             pane["visible"] = pane["window_active"] == "1" and pane["session"] in widths
             pane["watched"] = pane["visible"] and pane["session"] in focused
             pane["bar"] = widths.get(pane["session"], int(pane["width"]))
@@ -192,11 +196,55 @@ def folders():
             print(f"{folder}\t{panes.get(ttys.get(pid), '')}\t{name}")
 
 
-def state_of(record, seen_at):
+_errors = {}
+
+
+def error_of(record, now):
+    """What stopped the last turn, as Claude Code's transcript has it; "" if nothing did."""
+    key = record.get("sessionId"), record.get("statusUpdatedAt", 0)
+    if key not in _errors:
+        error = ""
+        try:
+            with open(transcript(key[0]), "rb") as file:
+                file.seek(max(os.path.getsize(file.name) - (1 << 18), 0))
+                lines = file.read().split(b"\n")
+            last = next(line for line in reversed(lines) if re.search(rb'"type":"(user|assistant)"', line) and b'"message":' in line)
+            if b'"isApiErrorMessage":true' in last:
+                error = str(json.loads(last).get("error") or "unknown")
+        except (OSError, TypeError, ValueError, StopIteration):
+            pass
+        if now - key[1] / 1000 < 3:  # its last line may still be on the way
+            return error
+        _errors[key] = error
+    return _errors[key]
+
+
+def state_of(record, seen_at, now):
     state = FROM_CLAUDE.get(record.get("status"), "idle")
     if state == "idle" and record.get("status") == "idle" and record.get("statusUpdatedAt", 0) / 1000 > seen_at:
-        return "done"
+        return "failed" if error_of(record, now) else "done"
     return state
+
+
+def ended(panes, seen):
+    """The shells where a long command ended and nobody looked since, as if each were a session."""
+    return [
+        {
+            **pane,
+            "state": "done" if pane["status"] in ("", "0") else "failed",
+            "name": f"{os.path.basename(pane['path']) if pane['auto_name'] == '1' else pane['window_name']} {ago(int(pane['took']))}",
+        }
+        for pane in panes
+        if "state" not in pane and pane["running"] != "1" and pane["ended"] and int(pane["took"] or 0) >= LONG and int(pane["ended"]) > seen[pane["id"]]
+    ]
+
+
+def notify(shell):
+    """A note from macOS: whoever runs a long command is often in another app by the time it ends."""
+    title = "Lệnh xong" if shell["state"] == "done" else f"Lệnh lỗi (mã {shell['status']})"
+    where = f"{os.path.basename(shell['path'])} · tab {shell['place']} · {ago(int(shell['took']))}"
+    script = "on run argv\ndisplay notification (item 1 of argv) with title (item 2 of argv)\nend run"
+    subprocess.Popen([NOTIFY, "-e", script, where, title], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def mark(state, flashing=False):
@@ -245,15 +293,15 @@ def snapshot(seen, now):
         return None, None, None
     sessions = claude_sessions()
     for pane in panes:
-        if pane["watched"]:
+        if pane["watched"] or pane["id"] not in seen:
             seen[pane["id"]] = now
         record = sessions.get(pane["tty"])
         if record:
-            pane["state"] = state_of(record, seen.setdefault(pane["id"], now))
+            pane["state"] = state_of(record, seen[pane["id"]], now)
             name = unicodedata.normalize("NFC", str(record.get("name") or "claude"))
             pane["name"] = " ".join(name.replace("#[", "[").split())
             pane["since"] = record.get("statusUpdatedAt", 0) / 1000
-            pane["waiting_for"] = record.get("waitingFor") or ""
+            pane["waiting_for"] = record.get("waitingFor") or (WHY_FAILED.get(error_of(record, now), "") if pane["state"] == "failed" else "")
             pane["cwd"] = str(record.get("cwd") or "")
             pane["record"] = record
             pane["account"], pane["conversation"] = record["account"], record.get("sessionId") or ""
@@ -475,7 +523,7 @@ def loop():
     left = (line.split("=", 1) for line in (tmux("showenv", "-gh") or "").splitlines())
     shown = {name: value for name, value in left if name.startswith("ai_")}
     seen = json.loads(shown.get("ai_seen") or "{}")
-    texts, states, dropped, clients, look_at, failed = {}, None, None, {}, 0, 0
+    texts, states, dropped, clients, look_at, failed, told = {}, None, None, {}, 0, 0, None
     iterm = ITerm() if os.path.exists(IT2) else None
     now_tabs, since, saved_tabs, server = None, 0, None, None
     while True:
@@ -496,6 +544,12 @@ def loop():
             if dropped is not None and any(count != dropped.get(name, (None, "0"))[1] for name, (_, count) in clients.items()):
                 redraw_pictures(agents)
             dropped, look_at = clients, now + 1
+            shells = ended(panes, seen)
+            for shell in shells:
+                if told is not None and (shell["id"], shell["ended"]) not in told:
+                    notify(shell)
+            told = {(shell["id"], shell["ended"]) for shell in shells}
+            agents += shells
             if iterm:
                 iterm.tell(agents, {name: session for name, (session, _) in clients.items()})
             handed_over = texts.get("ai_seen")
