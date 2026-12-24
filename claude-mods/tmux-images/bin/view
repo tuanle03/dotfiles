@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""view FILE: the picture as large as this tmux pane takes. Any key or click closes.
+
+Runs in a pane of its own and writes to iTerm2 through tmux's passthrough. It
+fills no cells, so tmux has nothing to redraw over it. FILE is deleted at the end.
+"""
+
+import base64
+import os
+import re
+import select
+import signal
+import subprocess
+import sys
+import termios
+import tty
+
+
+def write(text):
+    os.write(1, text.encode())
+
+
+def to_iterm(sequence):
+    write("\033Ptmux;" + sequence.replace("\033", "\033\033") + "\033\\")
+
+
+def tmux(*args):
+    return subprocess.run(["tmux", *args], capture_output=True, text=True).stdout.split()
+
+
+def pixels(path):
+    out = subprocess.run(["/usr/bin/sips", "-g", "pixelWidth", "-g", "pixelHeight", path], capture_output=True, text=True).stdout
+    found = dict(re.findall(r"pixel(Width|Height): (\d+)", out))
+    return int(found["Width"]), int(found["Height"])
+
+
+def draw(encoded, size):
+    columns, rows, top, left, cell_width, cell_height = map(
+        int, tmux("display-message", "-p", "#{pane_width} #{pane_height} #{?#{==:#{status-position},top},#{e|+:#{pane_top},#{?#{==:#{status},on},1,#{?#{==:#{status},off},0,#{status}}}},#{pane_top}} #{pane_left} #{client_cell_width} #{client_cell_height}")
+    )
+    rows -= 1  # the hint's row
+    width, height = size
+    shape = (width / height) * ((cell_height or 32) / (cell_width or 14))  # columns per row
+    tall = min(rows, columns / shape)
+    box_rows, box_columns = max(1, int(tall)), max(1, min(columns, round(tall * shape)))
+    write("\033[2J\033[%d;1H\033[2m%s\033[0m" % (rows + 1, "Esc, phím bất kỳ hoặc click để đóng".center(columns).rstrip()))
+    # One sequence for all of it: tmux redraws its bar between two, and iTerm2 would
+    # draw where the bar left the cursor and take the bar's text for picture data.
+    to_iterm(
+        "\0337\033[%d;%dH" % (top + 1 + (rows - box_rows) // 2, left + 1 + (columns - box_columns) // 2)
+        + f"\033]1337;File=inline=1;width={box_columns};height={box_rows};preserveAspectRatio=1;doNotMoveCursor=1:{encoded}\a"
+        + "\0338"
+    )
+
+
+def encode(path):
+    """The picture in base64; as a JPEG when tmux would drop a sequence that long."""
+    most = int((tmux("show-options", "-sv", "input-buffer-size") or [1 << 20])[0]) - 1000
+    with open(path, "rb") as file:
+        encoded = base64.b64encode(file.read()).decode()
+    for longest_side in (3000, 2000, 1400, 900):
+        if len(encoded) <= most:
+            break
+        small = path + ".jpg"
+        convert = ["/usr/bin/sips", "-s", "format", "jpeg", "-s", "formatOptions", "85", "-Z", str(longest_side)]
+        subprocess.run([*convert, path, "--out", small], capture_output=True)
+        with open(small, "rb") as file:
+            encoded = base64.b64encode(file.read()).decode()
+        os.remove(small)
+    return encoded
+
+
+def main(path):
+    encoded, size = encode(path), pixels(path)
+    before = termios.tcgetattr(0)
+    tty.setraw(0)
+    write("\033[?1049h\033[?25l\033[?1000h\033[?1006h\033[?1004h")  # mouse and focus reports
+    try:
+        drawn_at = None
+        while True:
+            now_at = tuple(os.get_terminal_size())
+            if now_at != drawn_at:
+                draw(encoded, size)
+                drawn_at = now_at
+            if not select.select([0], [], [], 0.3)[0]:
+                continue
+            keys = os.read(0, 1024)
+            if b"\033[I" in keys:
+                drawn_at = None  # back from another window: tmux cleared the picture
+            if re.sub(rb"\033\[[IO]|\033\[<\d+;\d+;\d+m", b"", keys):  # not focus, not a button's release
+                return
+    finally:
+        write("\033[?1004l\033[?1006l\033[?1000l\033[?25h\033[?1049l")
+        termios.tcsetattr(0, termios.TCSADRAIN, before)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGHUP, lambda *_: sys.exit())  # tmux closed the pane: still delete FILE
+    try:
+        main(sys.argv[1])
+    finally:
+        os.remove(sys.argv[1])

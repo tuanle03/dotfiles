@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""thumb IN OUT PIXELS: IN as a PNG of 64 colours, PIXELS on its longest side.
+
+Claude Code sends the pictures on the screen again at each step of a scroll. With so
+few colours a screenshot takes a tenth of the bytes, and as small as this looks the same.
+"""
+
+import struct
+import subprocess
+import sys
+import zlib
+
+COLOURS = 64
+
+
+def pixels(path):
+    """(width, height, rows of (red, green, blue)) of a BMP that sips wrote."""
+    with open(path, "rb") as file:
+        data = file.read()
+    start, _, width, height, _, depth = struct.unpack("<IIiiHH", data[10:30])
+    if depth not in (24, 32):
+        raise ValueError(f"{depth} bits a pixel")
+    size = depth // 8
+    line = (width * size + 3) & ~3
+    order = range(abs(height)) if height < 0 else range(height - 1, -1, -1)
+    rows = []
+    for y in order:
+        row = data[start + y * line : start + y * line + width * size]
+        rows.append(list(zip(row[2::size], row[1::size], row[0::size])))
+    return width, abs(height), rows
+
+
+def palette(rows):
+    """At most COLOURS colours, and `colour with 5 bits a part -> its place among them`."""
+    found = {}
+    for row in rows:
+        for red, green, blue in row:
+            sums = found.setdefault((red >> 3, green >> 3, blue >> 3), [0, 0, 0, 0])
+            sums[0] += red
+            sums[1] += green
+            sums[2] += blue
+            sums[3] += 1
+    shades = [((red / n, green / n, blue / n), n, key) for key, (red, green, blue, n) in found.items()]
+
+    def widest(box):
+        ranges = [max(shade[0][part] for shade in box) - min(shade[0][part] for shade in box) for part in range(3)]
+        return max(ranges), ranges.index(max(ranges))
+
+    # Cut the box whose colours differ most, weighed by how much of the picture it is.
+    boxes = [shades]
+    while len(boxes) < COLOURS:
+        box = max(boxes, key=lambda box: widest(box)[0] * sum(n for _, n, _ in box) ** 0.5)
+        spread, part = widest(box)
+        if not spread:
+            break
+        middle = min(shade[0][part] for shade in box) + spread / 2
+        boxes.remove(box)
+        boxes += [[shade for shade in box if shade[0][part] <= middle], [shade for shade in box if shade[0][part] > middle]]
+    colours, place = [], {}
+    for index, box in enumerate(boxes):
+        total = sum(n for _, n, _ in box)
+        colours.append(bytes(round(sum(shade[part] * n for shade, n, _ in box) / total) for part in range(3)))
+        place.update((key, index) for _, _, key in box)
+    return colours, place
+
+
+def png(width, height, rows):
+    colours, place = palette(rows)
+    lines = b"".join(b"\0" + bytes(place[red >> 3, green >> 3, blue >> 3] for red, green, blue in row) for row in rows)
+    chunks = (
+        (b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 3, 0, 0, 0)),
+        (b"PLTE", b"".join(colours)),
+        (b"IDAT", zlib.compress(lines, 9)),
+        (b"IEND", b""),
+    )
+    return b"\x89PNG\r\n\x1a\n" + b"".join(
+        struct.pack(">I", len(body)) + name + body + struct.pack(">I", zlib.crc32(name + body)) for name, body in chunks
+    )
+
+
+if __name__ == "__main__":
+    source, target, longest = sys.argv[1:]
+    subprocess.run(["/usr/bin/sips", "-s", "format", "bmp", "-Z", longest, source, "--out", target], check=True, capture_output=True)
+    small = png(*pixels(target))
+    with open(target, "wb") as file:
+        file.write(small)

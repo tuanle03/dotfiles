@@ -3,14 +3,14 @@ credentials-file: /Users/tuanle/.cloudflared/cd03bdad-32de-456c-8949-e13c2b01d7b
 protocol: http2
 
 ingress:
-  - hostname: atlas.cnmeo.site
+  - hostname: atlas.210604.xyz
     service: http://localhost:3100
-  - hostname: lixicrm.cnmeo.site
+  - hostname: lixicrm.210604.xyz
     service: http://localhost:3000
-  - hostname: lixfollow.cnmeo.site
+  - hostname: lixfollow.210604.xyz
     service: http://localhost:4000
-  - hostname: montra.cnmeo.site
+  - hostname: montra.210604.xyz
     service: http://localhost:3020
-  - hostname: agentation.cnmeo.site
+  - hostname: agentation.210604.xyz
     service: http://localhost:4747
   - service: http_status:404

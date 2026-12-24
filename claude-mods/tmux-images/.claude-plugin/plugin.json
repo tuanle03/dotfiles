@@ -1,0 +1,1 @@
+{ "name": "tmux-images", "version": "0.1.0", "description": "Draws the pictures tools return (screenshots, images read) under their row when Claude Code runs inside tmux" }

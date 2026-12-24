@@ -24,6 +24,6 @@ which rtk             # Verify correct binary
 ## Hook-Based Usage
 
 All other commands are automatically rewritten by the Claude Code hook.
-Example: `git status` → `rtk git status` (transparent, 0 tokens overhead)
+Example: `git status` → `rtk git status`.
 
-Refer to CLAUDE.md for full command reference.
+The rewrite filters output. When a result looks empty or incomplete (seen with `find` and `ls`), rerun it as `rtk proxy <cmd>`.
