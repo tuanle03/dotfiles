@@ -1,5 +1,5 @@
 # /Users/tuanle/.config/tmuxinator/undercover.yml
-# https://undercover.cnmeo.site -> tunnel -> vite :3010 -> proxy -> server :3001
+# https://undercover.210604.xyz -> tunnel -> vite :3010 -> proxy -> server :3001
 
 name: undercover
 root: ~/projects/undercover

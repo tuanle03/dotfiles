@@ -1,13 +1,18 @@
 # cloudflared
 
+> **20/10/2026:** `cnmeo.site` expired. The `cnmeo` tunnel keeps its name but its hostnames moved to
+> `210604.xyz` (montra, agentation, atlas, lixicrm, lixfollow `.210604.xyz`). Zones in use:
+> `210604.xyz` + `cnmoew.site`.
+
+
 Personal Cloudflare Tunnel configs. Two named tunnels expose four local dev services to public HTTPS hostnames via Cloudflare's edge — no port-forwarding, no static IP.
 
 ## What runs where
 
 | Tunnel  | Hostname              | Local target          | Use                          |
 | ------- | --------------------- | --------------------- | ---------------------------- |
-| `cnmeo` | `lixicrm.cnmeo.site`  | `http://localhost:3000` | Chatwoot (Rails)             |
-| `cnmeo` | `lixfollow.cnmeo.site`| `http://localhost:4000` | LixFollow API (FastAPI)      |
+| `cnmeo` | `lixicrm.210604.xyz`  | `http://localhost:3000` | Chatwoot (Rails)             |
+| `cnmeo` | `lixfollow.210604.xyz`| `http://localhost:4000` | LixFollow API (FastAPI)      |
 | `cnmoew`| `survey.cnmoew.site`  | `http://localhost:3000` | Survey app                   |
 | `cnmoew`| `cnmoew.site`         | `http://localhost:2106` | Apex app                     |
 
@@ -42,7 +47,7 @@ The configs in this repo are **machine-specific** — the `credentials-file` pat
 brew install cloudflared
 
 # 2. Authorize both zones in one go (multi-select in the browser)
-cloudflared tunnel login        # select cnmeo.site AND cnmoew.site
+cloudflared tunnel login        # select 210604.xyz AND cnmoew.site
                                 # cert lands at ~/.cloudflared/cert.pem
 
 # 3. Create the two tunnels
@@ -58,14 +63,14 @@ ln -sf ~/projects/dotfiles/cloudflared/cnmoew.yml  ~/.cloudflared/cnmoew.yml
 nvim ~/.cloudflared/config.yml ~/.cloudflared/cnmoew.yml
 
 # 6. Route the hostnames at the new tunnels — USE UUID (see Gotchas)
-cloudflared tunnel route dns --overwrite-dns <cnmeo-uuid>  lixicrm.cnmeo.site
-cloudflared tunnel route dns --overwrite-dns <cnmeo-uuid>  lixfollow.cnmeo.site
+cloudflared tunnel route dns --overwrite-dns <cnmeo-uuid>  lixicrm.210604.xyz
+cloudflared tunnel route dns --overwrite-dns <cnmeo-uuid>  lixfollow.210604.xyz
 cloudflared tunnel route dns --overwrite-dns <cnmoew-uuid> survey.cnmoew.site
 cloudflared tunnel route dns --overwrite-dns <cnmoew-uuid> cnmoew.site
 
 # 7. Smoke test
 cloudflared tunnel run cnmeo &
-curl https://lixfollow.cnmeo.site/health
+curl https://lixfollow.210604.xyz/health
 ```
 
 To run as a launchd daemon (auto-start on login):
@@ -102,7 +107,7 @@ dig +short <hostname> A   # proxied → returns Cloudflare edge IPs (not the CNA
 
 **Apex record (`cnmoew.site`).** Cloudflare's CNAME flattening lets a tunnel CNAME live at the zone apex transparently. No special config needed beyond the normal `route dns`.
 
-**Same local port across tunnels is fine but suspicious.** `lixicrm.cnmeo.site` and `survey.cnmoew.site` both proxy to `localhost:3000`. Only one app can bind that port at a time — so today both hostnames serve whatever is on :3000 (typically Chatwoot). Adjust if you actually want them to be different apps.
+**Same local port across tunnels is fine but suspicious.** `lixicrm.210604.xyz` and `survey.cnmoew.site` both proxy to `localhost:3000`. Only one app can bind that port at a time — so today both hostnames serve whatever is on :3000 (typically Chatwoot). Adjust if you actually want them to be different apps.
 
 ## Operations cheatsheet
 

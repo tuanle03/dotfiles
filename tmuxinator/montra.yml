@@ -2,7 +2,7 @@
 #
 # Puma on :3020 is the only entry point: vite_rails proxies /vite-dev to the Vite
 # dev server on :3036 (config/vite.json). The cnmeo tunnel (~/.cloudflared/config.yml)
-# sends montra.cnmeo.site -> :3020 and agentation.cnmeo.site -> :4747.
+# sends montra.210604.xyz -> :3020 and agentation.210604.xyz -> :4747.
 #
 # Same processes as the repo's Procfile.dev, one pane each instead of `bin/dev`
 # (overmind), so a `debugger` stops right in the rails pane.
