@@ -106,7 +106,7 @@ Prefix is `C-Space`. Vim-style pane navigation (`h/j/k/l`). Config splits across
 The bar shows one mark per Claude Code pane: `◆` waiting for you (the tab flashes until
 you open it), `✓` done and not seen yet, `✻` and a light running through the title while it works, a turning `◐` for a
 background command, `○` idle. `tmux/ai-status` (linked as `~/.local/bin/tmux-ai`) reads
-the states. `claude-mods/tmux-images` draws the pictures tools return inside tmux; a click opens one full size, over the screen from tmux 3.8 on and in a tab of its own before. With more pictures on the screen than tmux can redraw at once, the rest are grey boxes until there is room; a click opens those too.
+the states. `claude-mods/tmux-images` draws the pictures tools return inside tmux; a click opens one full size in a tab of its own. With more pictures on the screen than tmux can redraw at once, the rest are grey boxes until there is room; a click opens those too.
 
 - `prefix a`: every session with its screen. Enter goes there, Ctrl-Y takes the lit choice of its prompt, Ctrl-N refuses, Tab sends a message.
 - `prefix R`: opens the tabs of the last tmux server again, each Claude conversation on its own account. The loop saves them to `~/.local/state/tmux-ai`.

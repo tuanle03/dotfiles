@@ -417,7 +417,7 @@ def tabs(panes):
     """The sessions as they can be opened again: windows, folders, conversations."""
     sessions = {}
     for pane in panes:
-        if pane["floating"] == "1":  # a picture (claude-mods/tmux-images), open for a moment
+        if pane["floating"] == "1":  # not part of the layout
             continue
         name, index = pane["place"].rsplit(":", 1)
         window = sessions.setdefault(name, {}).setdefault(

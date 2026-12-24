@@ -36,8 +36,7 @@ test('a picture keeps its proportions in the box it is given', () => {
 })
 
 const CASES = [
-  ['in tmux', '/tmp/tmux,1,0', 1, ['new-pane']],
-  ['in a tmux without floating panes', '/tmp/tmux,1,0', 1, ['new-pane', 'new-window']],
+  ['in tmux', '/tmp/tmux,1,0', 1, ['new-window']],
   ['outside tmux', undefined, 0, []],
 ] as const
 
@@ -47,9 +46,8 @@ for (const [name, tmux, count, opened] of CASES) {
     on('env.get', (_, e) => ({ value: e.name === 'TMUX' ? tmux : '/data' }))
     on('process.run', (_, e) => {
       ran.push(e.argv)
-      const isUnknown = e.argv[1] === 'new-pane' && opened.length > 1
 
-      return { value: { exitCode: isUnknown ? 1 : 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+      return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     })
     on('fs.write', () => ({ value: undefined }))
     on('fs.remove', () => ({ value: undefined }))
@@ -88,15 +86,15 @@ function engine(on: On, ran: string[] = []) {
   })
 }
 
-// 26 x 6 cells a picture; this screen has room for two.
-const viewport = { columns: 80, rows: 40, isFullscreen: true }
+// 20 x 5 cells a picture; this screen has room for two.
+const viewport = { columns: 60, rows: 35, isFullscreen: true }
 const group = (id: string, onScreen: OnScreen | null) => ({
   ...GROUP,
   requestId: id,
   viewport,
   props: { ...GROUP.props, onScreen, calls: [{ ...GROUP.props.calls[0], tool_use_id: id }] },
 })
-const SEEN = { first: 0, last: 7, of: 8 }
+const SEEN = { first: 0, last: 6, of: 7 }
 
 test('pictures made at the same moment do not share a file', async ($, on) => {
   const ran: string[] = []
@@ -111,23 +109,23 @@ test('pictures made at the same moment do not share a file', async ($, on) => {
 
 test('draws the pictures on the screen while tmux has room for their cells', async ($, on) => {
   engine(on)
-  const isDrawn = async (id: string, onScreen: OnScreen | null) => {
+  const look = async (id: string, onScreen: OnScreen | null) => {
     const ui = await $.ui.mount(group(id, onScreen))
     const image = await ui.find({ type: 'Image' })
-    const waiting = await ui.find({ type: 'Text', text: /bấm để xem/ })
+    const box = await ui.find({ type: 'Text', text: /bấm để xem/ })
     await ui.unmount()
-    expect(Boolean(image)).toBe(!waiting)
 
-    return Boolean(image)
+    return image ? 'picture' : box ? 'box' : 'cut'
   }
-  expect(await isDrawn('a', null)).toBe(false)
-  expect(await isDrawn('a', { first: 6, last: 7, of: 8 })).toBe(false)
-  expect(await isDrawn('a', SEEN)).toBe(true)
-  expect(await isDrawn('b', SEEN)).toBe(true)
-  expect(await isDrawn('c', SEEN)).toBe(false)
-  expect(await isDrawn('a', SEEN)).toBe(true)
-  expect(await isDrawn('b', null)).toBe(false)
-  expect(await isDrawn('c', SEEN)).toBe(true)
+  expect(await look('a', null)).toBe('cut')
+  expect(await look('a', { first: 4, last: 6, of: 7 })).toBe('cut')
+  expect(await look('a', { first: 0, last: 5, of: 7 })).toBe('cut')
+  expect(await look('a', { first: 2, last: 6, of: 7 })).toBe('picture')
+  expect(await look('b', SEEN)).toBe('picture')
+  expect(await look('c', SEEN)).toBe('box')
+  expect(await look('a', SEEN)).toBe('picture')
+  expect(await look('b', null)).toBe('cut')
+  expect(await look('c', SEEN)).toBe('picture')
 })
 
 test('a new prompt gives back the room of messages that are gone', async ($, on) => {
