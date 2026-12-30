@@ -2,7 +2,8 @@
 """Status of every Claude Code session running in this tmux server.
 
 ai-status          loop that keeps the bar's marks, titles and totals up to date and
-                   moves the marks; .tmux.conf starts it, one runs per server
+                   moves the marks; .tmux.conf starts it, one runs per server. When it
+                   dies it is started again, and error.log in STATE says what it died of
 ai-status pick C   fzf list of the sessions, with their screens; Enter moves tmux
                    client C there, other keys answer without going there
 ai-status restore C   list of the tabs the last tmux server had; opens the chosen ones
@@ -65,6 +66,7 @@ NOTIFY = os.environ.get("AI_STATUS_NOTIFY", "/usr/bin/osascript")
 MIN_TITLE = 6  # columns; with less room than that for each, tmux scrolls the tabs
 STEADY = 10  # seconds the tabs must stay the same to be saved: a shutdown closes them one by one
 KEPT = 5  # earlier servers whose tabs can still be opened again
+RETRY = 5  # seconds before a loop that died is started again
 HINT = 600  # seconds a new server's bar says that there are tabs to open again
 FROM_CLAUDE = {"busy": "working", "waiting": "waiting", "shell": "background"}
 
@@ -530,11 +532,12 @@ def loop():
         now = time.time()
         if now >= look_at:
             if os.stat(__file__).st_mtime != edited:
-                os.execv(__file__, [__file__])
+                os.execv(__file__, [__file__, "loop"])
             panes, agents, clients = snapshot(seen, now)
             if panes is None:  # still starting, or gone
                 failed += 1
-                if failed == 5:
+                pid = int(server.split(".")[0] if server else os.environ["TMUX"].split(",")[1])
+                if failed >= 5 and not is_alive(pid):  # a busy machine makes tmux fail too
                     if iterm:
                         iterm.tell([], {})
                     return
@@ -555,7 +558,7 @@ def loop():
             handed_over = texts.get("ai_seen")
             if panes and panes[0]["server"] != server:
                 if server:  # tmux was closed and started again at once: this loop is the old one's
-                    os.execv(__file__, [__file__])
+                    os.execv(__file__, [__file__, "loop"])
                 server = panes[0]["server"]
                 set_aside(server)
             if panes and tabs(panes) != now_tabs:
@@ -576,6 +579,24 @@ def loop():
         show(shown, {**texts, **moving}, clients)
         shown = {**texts, **moving}
         time.sleep(TICK if moving else 1)
+
+
+def keep_running():
+    """`loop`, started again each time it dies. It ends well only when tmux is gone or
+    another one runs."""
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    path = f"{STATE}/error.log"
+    while True:
+        full = os.path.exists(path) and os.path.getsize(path) > 1 << 20
+        with open(path, "w" if full else "a") as log:
+            try:
+                code = subprocess.run([__file__, "loop"], stderr=log).returncode
+            except OSError as error:  # git took this file away for a moment, or no process is left
+                code = error
+            if code == 0:
+                return
+            print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} loop ended: {code}", file=log)
+        time.sleep(RETRY)
 
 
 def ago(seconds):
@@ -829,13 +850,14 @@ def main(command="", *args):
     elif command == "screen":
         print(screen(args[0], int(os.environ.get("FZF_PREVIEW_LINES", 40))))
     elif command:
-        {"folders": folders, "pick": pick, "changes": changes, "answer": answer, "reply": reply, "restore": restore}[command](*args)
+        {"loop": loop, "folders": folders, "pick": pick, "changes": changes, "answer": answer, "reply": reply, "restore": restore}[command](*args)
     else:
-        loop()
+        keep_running()
 
 
 if __name__ == "__main__":
     try:
         main(*sys.argv[1:])
     except (BrokenPipeError, KeyboardInterrupt, FileNotFoundError):
-        pass
+        if sys.argv[1:] == ["loop"]:  # `keep_running` must know, and error.log too
+            raise
