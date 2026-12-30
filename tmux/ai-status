@@ -87,19 +87,19 @@ def list_panes():
     out = tmux(
         "list-clients", "-F", "client\t#{session_id}\t#{client_flags}\t#{client_name}\t#{client_discarded}\t#{client_width}", ";",
         "list-panes", "-a", "-F",
-        "pane\t#{pane_id}\t#{pane_tty}\t#{window_id}\t#{session_name}:#{window_index}\t#{session_id}\t#{window_active}\t#{pane_active}\t#{pane_in_mode}\t#{window_width}\t#{window_name}\t#{automatic-rename}\t#{window_layout}\t#{pane_current_path}\t#{pane_floating_flag}\t#{pid}.#{start_time}\t#{pane_command_running}\t#{pane_command_duration}\t#{pane_command_end_time}\t#{pane_command_status}",
+        "pane\t#{pane_id}\t#{pane_tty}\t#{window_id}\t#{session_name}:#{window_index}\t#{session_id}\t#{window_active}\t#{pane_active}\t#{pane_in_mode}\t#{window_width}\t#{window_name}\t#{automatic-rename}\t#{window_layout}\t#{pane_current_path}\t#{pane_floating_flag}\t#{pid}.#{start_time}\t#{pane_command_running}\t#{pane_command_duration}\t#{pane_command_end_time}\t#{pane_command_status}\t#{pane_title}",
     )
     if out is None:
         return None, {}
     focused, widths, clients, panes = set(), {}, {}, []
-    for kind, *fields in (line.split("\t") for line in out.splitlines()):
+    for kind, *fields in (line.split("\t") for line in out.split("\n") if line):  # a title can hold other line ends
         if kind == "client":
             widths[fields[0]] = min(int(fields[4]), widths.get(fields[0], 9999))
             clients[fields[2]] = fields[0], fields[3]
             if "focused" in fields[1].split(","):
                 focused.add(fields[0])
         else:
-            pane = dict(zip(("id", "tty", "window", "place", "session", "window_active", "active", "in_mode", "width", "window_name", "auto_name", "layout", "path", "floating", "server", "running", "took", "ended", "status"), fields))
+            pane = dict(zip(("id", "tty", "window", "place", "session", "window_active", "active", "in_mode", "width", "window_name", "auto_name", "layout", "path", "floating", "server", "running", "took", "ended", "status", "title"), fields))
             pane["visible"] = pane["window_active"] == "1" and pane["session"] in widths
             pane["watched"] = pane["visible"] and pane["session"] in focused
             pane["bar"] = widths.get(pane["session"], int(pane["width"]))
@@ -288,17 +288,31 @@ def frames(now, texts, working):
     return shown
 
 
+def shown_in(pane, record, background):
+    """The session a pane shows. A tab can look into a background session, which has a
+    process and a record of its own: then its name is the pane's title, after a sign."""
+    title = unicodedata.normalize("NFC", pane["title"]).partition(" ")[2]
+    if title == unicodedata.normalize("NFC", str(record.get("name"))):
+        return record
+    return background.get((record["account"], title), record)
+
+
 def snapshot(seen, now):
     """Panes that run Claude, each with its state. `seen`: pane -> last time on screen."""
     panes, clients = list_panes()
     if panes is None:
         return None, None, None
     sessions = claude_sessions()
+    background = {
+        (record["account"], unicodedata.normalize("NFC", str(record.get("name")))): record
+        for record in sessions.values() if record.get("kind") == "bg"
+    }
     for pane in panes:
         if pane["watched"] or pane["id"] not in seen:
             seen[pane["id"]] = now
         record = sessions.get(pane["tty"])
         if record:
+            record = shown_in(pane, record, background)
             pane["state"] = state_of(record, seen[pane["id"]], now)
             name = unicodedata.normalize("NFC", str(record.get("name") or "claude"))
             pane["name"] = " ".join(name.replace("#[", "[").split())
