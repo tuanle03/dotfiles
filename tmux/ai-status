@@ -531,7 +531,8 @@ def can_open(tab):
 
 def loop():
     edited = os.stat(__file__).st_mtime
-    only_one = open(os.environ["TMUX"].split(",")[0] + ".ai-status", "w")
+    # Not beside the socket: macOS empties /tmp of old files, and then a second one could start.
+    only_one = open(f"{STATE}/{os.path.basename(os.environ['TMUX'].split(',')[0])}.lock", "w")
     try:
         fcntl.flock(only_one, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
