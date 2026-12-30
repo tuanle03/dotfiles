@@ -2,7 +2,8 @@
 """Status of every Claude Code session running in this tmux server.
 
 ai-status          loop that keeps the bar's marks, titles and totals up to date and
-                   moves the marks; .tmux.conf starts it, one runs per server
+                   moves the marks; .tmux.conf starts it, one runs per server. When it
+                   dies it is started again, and error.log in STATE says what it died of
 ai-status pick C   fzf list of the sessions, with their screens; Enter moves tmux
                    client C there, other keys answer without going there
 ai-status restore C   list of the tabs the last tmux server had; opens the chosen ones
@@ -65,6 +66,7 @@ NOTIFY = os.environ.get("AI_STATUS_NOTIFY", "/usr/bin/osascript")
 MIN_TITLE = 6  # columns; with less room than that for each, tmux scrolls the tabs
 STEADY = 10  # seconds the tabs must stay the same to be saved: a shutdown closes them one by one
 KEPT = 5  # earlier servers whose tabs can still be opened again
+RETRY = 5  # seconds before a loop that died is started again
 HINT = 600  # seconds a new server's bar says that there are tabs to open again
 FROM_CLAUDE = {"busy": "working", "waiting": "waiting", "shell": "background"}
 
@@ -85,19 +87,19 @@ def list_panes():
     out = tmux(
         "list-clients", "-F", "client\t#{session_id}\t#{client_flags}\t#{client_name}\t#{client_discarded}\t#{client_width}", ";",
         "list-panes", "-a", "-F",
-        "pane\t#{pane_id}\t#{pane_tty}\t#{window_id}\t#{session_name}:#{window_index}\t#{session_id}\t#{window_active}\t#{pane_active}\t#{pane_in_mode}\t#{window_width}\t#{window_name}\t#{automatic-rename}\t#{window_layout}\t#{pane_current_path}\t#{pane_floating_flag}\t#{pid}.#{start_time}\t#{pane_command_running}\t#{pane_command_duration}\t#{pane_command_end_time}\t#{pane_command_status}",
+        "pane\t#{pane_id}\t#{pane_tty}\t#{window_id}\t#{session_name}:#{window_index}\t#{session_id}\t#{window_active}\t#{pane_active}\t#{pane_in_mode}\t#{window_width}\t#{window_name}\t#{automatic-rename}\t#{window_layout}\t#{pane_current_path}\t#{pane_floating_flag}\t#{pid}.#{start_time}\t#{pane_command_running}\t#{pane_command_duration}\t#{pane_command_end_time}\t#{pane_command_status}\t#{pane_title}",
     )
     if out is None:
         return None, {}
     focused, widths, clients, panes = set(), {}, {}, []
-    for kind, *fields in (line.split("\t") for line in out.splitlines()):
+    for kind, *fields in (line.split("\t") for line in out.split("\n") if line):  # a title can hold other line ends
         if kind == "client":
             widths[fields[0]] = min(int(fields[4]), widths.get(fields[0], 9999))
             clients[fields[2]] = fields[0], fields[3]
             if "focused" in fields[1].split(","):
                 focused.add(fields[0])
         else:
-            pane = dict(zip(("id", "tty", "window", "place", "session", "window_active", "active", "in_mode", "width", "window_name", "auto_name", "layout", "path", "floating", "server", "running", "took", "ended", "status"), fields))
+            pane = dict(zip(("id", "tty", "window", "place", "session", "window_active", "active", "in_mode", "width", "window_name", "auto_name", "layout", "path", "floating", "server", "running", "took", "ended", "status", "title"), fields))
             pane["visible"] = pane["window_active"] == "1" and pane["session"] in widths
             pane["watched"] = pane["visible"] and pane["session"] in focused
             pane["bar"] = widths.get(pane["session"], int(pane["width"]))
@@ -286,17 +288,31 @@ def frames(now, texts, working):
     return shown
 
 
+def shown_in(pane, record, background):
+    """The session a pane shows. A tab can look into a background session, which has a
+    process and a record of its own: then its name is the pane's title, after a sign."""
+    title = unicodedata.normalize("NFC", pane["title"]).partition(" ")[2]
+    if title == unicodedata.normalize("NFC", str(record.get("name"))):
+        return record
+    return background.get((record["account"], title), record)
+
+
 def snapshot(seen, now):
     """Panes that run Claude, each with its state. `seen`: pane -> last time on screen."""
     panes, clients = list_panes()
     if panes is None:
         return None, None, None
     sessions = claude_sessions()
+    background = {
+        (record["account"], unicodedata.normalize("NFC", str(record.get("name")))): record
+        for record in sessions.values() if record.get("kind") == "bg"
+    }
     for pane in panes:
         if pane["watched"] or pane["id"] not in seen:
             seen[pane["id"]] = now
         record = sessions.get(pane["tty"])
         if record:
+            record = shown_in(pane, record, background)
             pane["state"] = state_of(record, seen[pane["id"]], now)
             name = unicodedata.normalize("NFC", str(record.get("name") or "claude"))
             pane["name"] = " ".join(name.replace("#[", "[").split())
@@ -515,7 +531,8 @@ def can_open(tab):
 
 def loop():
     edited = os.stat(__file__).st_mtime
-    only_one = open(os.environ["TMUX"].split(",")[0] + ".ai-status", "w")
+    # Not beside the socket: macOS empties /tmp of old files, and then a second one could start.
+    only_one = open(f"{STATE}/{os.path.basename(os.environ['TMUX'].split(',')[0])}.lock", "w")
     try:
         fcntl.flock(only_one, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -530,11 +547,12 @@ def loop():
         now = time.time()
         if now >= look_at:
             if os.stat(__file__).st_mtime != edited:
-                os.execv(__file__, [__file__])
+                os.execv(__file__, [__file__, "loop"])
             panes, agents, clients = snapshot(seen, now)
             if panes is None:  # still starting, or gone
                 failed += 1
-                if failed == 5:
+                pid = int(server.split(".")[0] if server else os.environ["TMUX"].split(",")[1])
+                if failed >= 5 and not is_alive(pid):  # a busy machine makes tmux fail too
                     if iterm:
                         iterm.tell([], {})
                     return
@@ -555,7 +573,7 @@ def loop():
             handed_over = texts.get("ai_seen")
             if panes and panes[0]["server"] != server:
                 if server:  # tmux was closed and started again at once: this loop is the old one's
-                    os.execv(__file__, [__file__])
+                    os.execv(__file__, [__file__, "loop"])
                 server = panes[0]["server"]
                 set_aside(server)
             if panes and tabs(panes) != now_tabs:
@@ -576,6 +594,24 @@ def loop():
         show(shown, {**texts, **moving}, clients)
         shown = {**texts, **moving}
         time.sleep(TICK if moving else 1)
+
+
+def keep_running():
+    """`loop`, started again each time it dies. It ends well only when tmux is gone or
+    another one runs."""
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    path = f"{STATE}/error.log"
+    while True:
+        full = os.path.exists(path) and os.path.getsize(path) > 1 << 20
+        with open(path, "w" if full else "a") as log:
+            try:
+                code = subprocess.run([__file__, "loop"], stderr=log).returncode
+            except OSError as error:  # git took this file away for a moment, or no process is left
+                code = error
+            if code == 0:
+                return
+            print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} loop ended: {code}", file=log)
+        time.sleep(RETRY)
 
 
 def ago(seconds):
@@ -829,13 +865,14 @@ def main(command="", *args):
     elif command == "screen":
         print(screen(args[0], int(os.environ.get("FZF_PREVIEW_LINES", 40))))
     elif command:
-        {"folders": folders, "pick": pick, "changes": changes, "answer": answer, "reply": reply, "restore": restore}[command](*args)
+        {"loop": loop, "folders": folders, "pick": pick, "changes": changes, "answer": answer, "reply": reply, "restore": restore}[command](*args)
     else:
-        loop()
+        keep_running()
 
 
 if __name__ == "__main__":
     try:
         main(*sys.argv[1:])
     except (BrokenPipeError, KeyboardInterrupt, FileNotFoundError):
-        pass
+        if sys.argv[1:] == ["loop"]:  # `keep_running` must know, and error.log too
+            raise
